@@ -168,6 +168,28 @@ func TestSetHostnameInvokesUpstreamSet(t *testing.T) {
 	}
 }
 
+func TestSetOperatorInvokesUpstreamSet(t *testing.T) {
+	dir := t.TempDir()
+	argsPath := filepath.Join(dir, "args.txt")
+	cliPath := filepath.Join(dir, "fake-tailscale")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGS_PATH\"\n"
+	if err := os.WriteFile(cliPath, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARGS_PATH", argsPath)
+	if err := setOperator(cliPath, "/tmp/test.sock", "nobody"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "--socket=/tmp/test.sock\nset\n--operator=nobody\n"
+	if strings.ReplaceAll(string(got), "\r\n", "\n") != want {
+		t.Fatalf("upstream args = %q, want %q", got, want)
+	}
+}
+
 func TestParseDoctorArgsCustomStateDir(t *testing.T) {
 	t.Setenv("PORTABLE_TS_STATE_DIR", "")
 	t.Setenv("PORTABLE_TS_SOCKET", "")
@@ -324,6 +346,150 @@ func TestWaitForSocketHonorsTimeout(t *testing.T) {
 	err := waitForSocket(context.Background(), filepath.Join(t.TempDir(), "missing.sock"), done, 20*time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "timed out waiting for LocalAPI socket") {
 		t.Fatalf("waitForSocket() error = %v, want timeout", err)
+	}
+}
+
+func TestInitialUpArgsIncludesConfiguredOperator(t *testing.T) {
+	c := runtimeConfig{
+		hostname:    "portable-test",
+		socketPath:  "/run/portable-ts/tailscaled.sock",
+		loginServer: "https://control.example.test",
+	}
+	got := initialUpArgs(c, "nobody", true)
+	want := []string{
+		"--socket=/run/portable-ts/tailscaled.sock",
+		"up",
+		"--hostname=portable-test",
+		"--login-server=https://control.example.test",
+		"--operator=nobody",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("initialUpArgs() = %#v, want %#v", got, want)
+	}
+}
+
+func TestReadOperatorUser(t *testing.T) {
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "fake-tailscale")
+	script := `#!/bin/sh
+if [ "$2" = "get" ] && [ "$3" = "operator" ]; then
+  printf 'nobody\n'
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(cli, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readOperatorUser(cli, "/tmp/test.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "nobody" {
+		t.Fatalf("readOperatorUser() = %q, want nobody", got)
+	}
+}
+
+func TestInitialUpSkipsOperatorInSingleUserProfile(t *testing.T) {
+	oldProfile := buildProfile
+	buildProfile = "single-user"
+	defer func() { buildProfile = oldProfile }()
+
+	dir := t.TempDir()
+	argsPath := filepath.Join(dir, "args.txt")
+	cli := filepath.Join(dir, "fake-tailscale")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGS_PATH\"\n"
+	if err := os.WriteFile(cli, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARGS_PATH", argsPath)
+	c := runtimeConfig{
+		hostname:        "portable-test",
+		socketPath:      filepath.Join(dir, "tailscaled.sock"),
+		operatorUser:    "nobody",
+		operatorUserSet: true,
+	}
+	if err := initialUp(context.Background(), cli, c); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(got), "--operator=") {
+		t.Fatalf("single-user profile passed peercred-only operator flag: %q", got)
+	}
+}
+
+func TestInitialUpUsesConfiguredOperatorInPeercredProfile(t *testing.T) {
+	oldProfile := buildProfile
+	buildProfile = "peercred"
+	defer func() { buildProfile = oldProfile }()
+
+	dir := t.TempDir()
+	argsPath := filepath.Join(dir, "args.txt")
+	cli := filepath.Join(dir, "fake-tailscale")
+	script := `#!/bin/sh
+if [ "$2" = "get" ] && [ "$3" = "operator" ]; then
+  printf 'nobody\n'
+  exit 0
+fi
+printf '%s\n' "$@" > "$ARGS_PATH"
+`
+	if err := os.WriteFile(cli, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARGS_PATH", argsPath)
+	c := runtimeConfig{
+		hostname:        "portable-test",
+		socketPath:      filepath.Join(dir, "tailscaled.sock"),
+		operatorUser:    "nobody",
+		operatorUserSet: true,
+	}
+	if err := initialUp(context.Background(), cli, c); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "--operator=nobody") {
+		t.Fatalf("initialUp args = %q, want explicit operator preservation", got)
+	}
+}
+
+func TestInitialUpUsesPersistedOperatorFallback(t *testing.T) {
+	oldProfile := buildProfile
+	buildProfile = "peercred"
+	defer func() { buildProfile = oldProfile }()
+
+	dir := t.TempDir()
+	argsPath := filepath.Join(dir, "args.txt")
+	cli := filepath.Join(dir, "fake-tailscale")
+	script := `#!/bin/sh
+if [ "$2" = "get" ] && [ "$3" = "operator" ]; then
+  printf 'nobody\n'
+  exit 0
+fi
+printf '%s\n' "$@" > "$ARGS_PATH"
+`
+	if err := os.WriteFile(cli, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARGS_PATH", argsPath)
+	c := runtimeConfig{
+		hostname:   "portable-test",
+		socketPath: filepath.Join(dir, "tailscaled.sock"),
+	}
+	if err := initialUp(context.Background(), cli, c); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "--operator=nobody") {
+		t.Fatalf("initialUp args = %q, want operator from existing LocalAPI prefs", got)
 	}
 }
 

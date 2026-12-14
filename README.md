@@ -79,11 +79,13 @@ To use a separate state directory or socket, set PORTABLE_TS_STATE_DIR and PORTA
 
 Use the `-peercred` artifact on ordinary Linux hosts. It keeps upstream Unix socket peer-UID/PID identity enabled. A non-root daemon owner can operate its own node; an explicitly configured operator can write preferences with `portable-ts set --operator=USERNAME`; other local UIDs are read-only. The operator role is not local-admin. Root-only LocalAPI operations, including serving filesystem paths or Unix sockets, remain restricted to root. The default systemd service runs as the dedicated `portable-ts` user, which can manage its own daemon without granting other UIDs write access.
 
-Configure an operator as the daemon owner after the daemon has started:
+Configure a persistent operator in `/etc/portable-ts/runtime.env` before starting the systemd service:
 
 ```sh
-portable-ts set --operator=USERNAME
+PORTABLE_TS_OPERATOR=USERNAME
 ```
+
+For a manually launched runtime, pass `--operator=USERNAME` to `portable-ts run`. The runtime also supports `portable-ts set --operator=USERNAME` for an immediate preference change; use the environment variable or run flag as the durable source of truth so the operator is reapplied if the service has to recover through `tailscale up` while logged out or awaiting machine approval.
 
 For the systemd service installed by this repository, add the operator to the service's dedicated group so it can traverse the `0750` runtime directory, then start a fresh login session to pick up the supplementary group:
 

@@ -28,6 +28,8 @@ var buildProfile = "unbundled"
 
 type runtimeConfig struct {
 	hostname, stateDir, socketPath, authKey, loginServer, socks5Server, httpProxy string
+	operatorUser                                                                  string
+	operatorUserSet                                                               bool
 	verbose                                                                       int
 	noLogsNoSupport                                                               bool
 }
@@ -91,6 +93,7 @@ Runtime flags:
   --socket PATH                 Private LocalAPI socket path
   TS_AUTHKEY env                Optional first-enrollment key (never put it in argv)
   --login-server URL            Optional custom control server
+  --operator USERNAME           Peer-credential LocalAPI operator (persist with PORTABLE_TS_OPERATOR)
   --verbose N                   Upstream daemon verbosity (default 0)
   --socks5-server ADDR          Optional SOCKS5 listener (default disabled)
   --http-proxy-listen ADDR      Optional HTTP proxy listener (default disabled)
@@ -121,7 +124,7 @@ func doctor(args []string) error {
 		return err
 	}
 	fmt.Printf("portable-ts %s\nEmbedded Tailscale: %s\nBuild profile: %s\nPlatform: %s/%s\nNetworking: userspace (no TUN, no host-route changes)\nState: %s\nSocket: %s\n", version, upstreamVersion, buildProfile, runtime.GOOS, runtime.GOARCH, stateDir, socket)
-	for _, k := range []string{"TS_AUTHKEY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"} {
+	for _, k := range []string{"TS_AUTHKEY", "PORTABLE_TS_OPERATOR", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"} {
 		if os.Getenv(k) != "" {
 			fmt.Printf("%s: configured\n", k)
 		} else {
@@ -248,7 +251,11 @@ func printKernelUDPBufferLimits() {
 }
 
 func run(args []string) error {
-	c := runtimeConfig{authKey: os.Getenv("TS_AUTHKEY")}
+	c := runtimeConfig{
+		authKey:         os.Getenv("TS_AUTHKEY"),
+		operatorUser:    os.Getenv("PORTABLE_TS_OPERATOR"),
+		operatorUserSet: os.Getenv("PORTABLE_TS_OPERATOR") != "",
+	}
 	_ = os.Unsetenv("TS_AUTHKEY")
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -256,6 +263,7 @@ func run(args []string) error {
 	fs.StringVar(&c.stateDir, "state-dir", defaultStateDir(), "Persistent state directory")
 	fs.StringVar(&c.socketPath, "socket", "", "Tailscale LocalAPI Unix socket")
 	fs.StringVar(&c.loginServer, "login-server", "", "Optional custom control server")
+	fs.StringVar(&c.operatorUser, "operator", c.operatorUser, "Peer-credential LocalAPI operator username (persist with PORTABLE_TS_OPERATOR)")
 	fs.IntVar(&c.verbose, "verbose", 0, "Upstream daemon verbosity")
 	fs.StringVar(&c.socks5Server, "socks5-server", "", "Optional SOCKS5 listener")
 	fs.StringVar(&c.httpProxy, "http-proxy-listen", "", "Optional HTTP proxy listener")
@@ -264,6 +272,7 @@ func run(args []string) error {
 		return err
 	}
 	hostnameProvided := flagWasSet(fs, "hostname")
+	c.operatorUserSet = c.operatorUserSet || flagWasSet(fs, "operator")
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
 	}
@@ -334,6 +343,13 @@ func run(args []string) error {
 			}
 		}
 		log.Printf("existing node state detected (backend=%s); preserving preferences", state)
+	}
+	if buildProfile == "peercred" && c.operatorUserSet {
+		if err := setOperator(p.tailscale, c.socketPath, c.operatorUser); err != nil {
+			log.Printf("[warning] could not apply configured LocalAPI operator: %v", err)
+		} else {
+			log.Printf("configured peer-credential LocalAPI operator")
+		}
 	}
 	if ctx.Err() == nil {
 		log.Printf("runtime ready; use portable-ts status and portable-ts ssh user@host")
@@ -472,11 +488,48 @@ func setHostname(cli, socket, hostname string) error {
 	return cmd.Run()
 }
 
-func initialUp(ctx context.Context, cli string, c runtimeConfig) error {
+func setOperator(cli, socket, operatorUser string) error {
+	cmd := newChildCommand(cli, "--socket="+socket, "set", "--operator="+operatorUser)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func initialUpArgs(c runtimeConfig, operatorUser string, operatorUserSet bool) []string {
 	args := []string{"--socket=" + c.socketPath, "up", "--hostname=" + c.hostname}
 	if c.loginServer != "" {
 		args = append(args, "--login-server="+c.loginServer)
 	}
+	if operatorUserSet {
+		args = append(args, "--operator="+operatorUser)
+	}
+	return args
+}
+
+// readOperatorUser preserves an explicitly configured LocalAPI operator when
+// initialUp has to repeat "tailscale up" during login or machine-auth recovery.
+func readOperatorUser(cli, socket string) (string, error) {
+	out, err := newChildCommand(cli, "--socket="+socket, "get", "operator").Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func initialUp(ctx context.Context, cli string, c runtimeConfig) error {
+	operatorUser, operatorUserSet := c.operatorUser, c.operatorUserSet
+	if buildProfile == "peercred" && !operatorUserSet {
+		current, err := readOperatorUser(cli, c.socketPath)
+		if err != nil {
+			log.Printf("[warning] could not read current LocalAPI operator; set PORTABLE_TS_OPERATOR or --operator to preserve it across recovery: %v", err)
+		} else if current != "" {
+			operatorUser, operatorUserSet = current, true
+		}
+	}
+	if buildProfile != "peercred" {
+		operatorUser, operatorUserSet = "", false
+	}
+	args := initialUpArgs(c, operatorUser, operatorUserSet)
 	var keyPath string
 	if c.authKey != "" {
 		f, e := os.CreateTemp(filepath.Dir(c.socketPath), ".authkey-*")
