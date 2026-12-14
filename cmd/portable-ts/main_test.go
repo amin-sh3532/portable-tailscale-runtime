@@ -182,3 +182,13 @@ func TestParseDoctorArgsUsesEnvironment(t *testing.T) {
 		t.Fatalf("got state=%q socket=%q, want state=%q socket=%q", gotState, gotSocket, stateDir, socket)
 	}
 }
+
+func TestUDPBufferLimitWarning(t *testing.T) {
+	if got := udpBufferLimitWarning(7*1024*1024, 7*1024*1024); got != "" {
+		t.Fatalf("warning with sufficient limits = %q, want empty", got)
+	}
+	got := udpBufferLimitWarning(212992, 212992)
+	if !strings.Contains(got, "below Tailscale's 7 MiB request") || !strings.Contains(got, "rmem_max=212992") || !strings.Contains(got, "wmem_max=212992") {
+		t.Fatalf("unexpected constrained-buffer warning: %q", got)
+	}
+}

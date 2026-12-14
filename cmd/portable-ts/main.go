@@ -208,13 +208,36 @@ func parseDoctorArgs(args []string) (stateDir, socket string, err error) {
 	return stateDir, socket, nil
 }
 
+const requestedUDPSocketBufferBytes = 7 * 1024 * 1024
+
+func udpBufferLimitWarning(rmemMax, wmemMax uint64) string {
+	if rmemMax == 0 || wmemMax == 0 || (rmemMax >= requestedUDPSocketBufferBytes && wmemMax >= requestedUDPSocketBufferBytes) {
+		return ""
+	}
+	return fmt.Sprintf("kernel UDP buffer ceilings are below Tailscale's 7 MiB request (rmem_max=%d, wmem_max=%d); fallback socket buffers may reduce throughput. No host sysctl changes were attempted.", rmemMax, wmemMax)
+}
+
 func printKernelUDPBufferLimits() {
+	var rmemMax, wmemMax uint64
 	for _, name := range []string{"rmem_default", "rmem_max", "wmem_default", "wmem_max"} {
 		path := filepath.Join("/proc/sys/net/core", name)
 		value, err := os.ReadFile(path)
 		if err == nil {
-			fmt.Printf("Kernel UDP socket buffer %s: %s\n", name, strings.TrimSpace(string(value)))
+			raw := strings.TrimSpace(string(value))
+			fmt.Println("Kernel UDP socket buffer " + name + ": " + raw)
+			parsed, parseErr := strconv.ParseUint(raw, 10, 64)
+			if parseErr == nil {
+				switch name {
+				case "rmem_max":
+					rmemMax = parsed
+				case "wmem_max":
+					wmemMax = parsed
+				}
+			}
 		}
+	}
+	if warning := udpBufferLimitWarning(rmemMax, wmemMax); warning != "" {
+		fmt.Println("UDP buffer warning: " + warning)
 	}
 }
 
