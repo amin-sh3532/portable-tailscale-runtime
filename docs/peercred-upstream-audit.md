@@ -160,3 +160,31 @@ These are one-off measurements, not a benchmark. Repeat at production verbosity 
 - The REA inventory remains 31/31 extraction passes. The Go 1.27.4 Ghidra pseudocode caveat above still applies; semantic conclusions rely on assembly/call-graph evidence plus the matching upstream source, not pseudocode alone.
 
 No production Tailscale service, host resolver file, ACL, sysctl, route, or persistent production state was changed by these tests.
+
+
+## Additional verification — 2026-12-15
+
+### Inbound TailSSH under an unprivileged peercred daemon
+
+- Upstream Tailscale 1.106.5 `ssh/tailssh/process_unix.go` explicitly documents that a non-root `tailscaled` can run sessions only as its own effective UID. `canSwitchToLocalUser` rejects a different UID before session startup.
+- The session incubator skips `Setgid` and `Setuid` when the requested IDs already match the daemon, and tolerates an unprivileged `setgroups` failure only when the requested supplementary groups already match the current groups.
+- Compiled the unmodified upstream `tailscale.com/ssh/tailssh` test binary and ran `TestSessionPTYMasterNotInheritedByLaterSessions` as UID 999/GID 988. PASS (0.19s). This exercised SSH session startup, a PTY session, a second session, and child-FD isolation with the daemon and local user both mapped to `portable-ts` UID 999.
+- Physical Tailnet inbound SSH to `root@` still fails with `can't switch user`, as expected. The same-UID Tailnet attempt is rejected earlier by the current SSH policy, so physical same-UID acceptance remains unverified without a policy change. No ACL was changed. Tracked in issue #46.
+- Supported peercred SSH contract: same-UID sessions only; no privilege elevation or cross-user switching.
+
+### PeerAPI DNS resolver A/B/A confirmation
+
+- Verified that the isolated true-vale exit-node daemon uses a distinct mount namespace and a private tmpfs mount for `/etc/resolv.conf`; its resolver file has a different device/inode from the host file.
+- With the private resolver set to `1.1.1.1` and `1.0.0.1`, the PeerAPI `/dns-query` endpoint returned public A records. Changing only that private resolver to `100.100.100.100` produced `DNS RCode = RCodeServerFailure`; restoring the public upstream immediately restored successful A-record responses. The host resolver was not changed.
+- This is a direct A/B/A reproduction of the Tailscale 1.106.5 PeerAPI DNS behavior. The test node's netmap has no global/default resolvers, so when the host resolver points back to the Tailscale service IP the PeerAPI avoids recursion and has no upstream for public names.
+- The Altare proxy matrix passed again with the true-vale Exit Node selected: SOCKS5 remote DNS and HTTP proxy hostname requests for `api.ipify.org`, `example.com`, and `www.cloudflare.com` all returned HTTP 200; egress remained `67.213.121.191`. Altare's raw `inotify_init1` probes still returned `EMFILE`, confirming the DNS and inotify findings are independent.
+- Issue #48 remains open pending an approved persistent upstream-resolver configuration. No tailnet-wide DNS, host resolver, ACL, route, or production service was changed.
+
+### Issue closure status
+
+- #43 closed after full parent-death E2E on true vale (both profiles) and Altare PRoot, including same-state identity recovery.
+- #44 closed after physical operator-durability E2E and passing CI.
+- #47 closed after physical Sigillo environment-scrubbing E2E and passing validation.
+- #45 remains open: three further raw `inotify_init1` probes on Altare returned `EMFILE`; only one inotify FD was visible across the 36-process PID namespace, so the exact host-level quota consumer remains unknown.
+- #46 remains open for physical same-UID Tailnet E2E because the current SSH policy rejects that login user before the daemon's same-UID path.
+- #48 remains open for a persistent DNS-upstream decision.
