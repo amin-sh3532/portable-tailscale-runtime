@@ -297,7 +297,7 @@ func run(args []string) error {
 		da = append(da, "--no-logs-no-support")
 	}
 	log.Printf("starting official Tailscale %s in userspace mode; state=%s socket=%s hostname=%s", upstreamVersion, c.stateDir, c.socketPath, c.hostname)
-	d := exec.Command(p.tailscaled, da...)
+	d := newDaemonCommand(p.tailscaled, da...)
 	d.Env = setEnv(os.Environ(), "STATE_DIRECTORY", c.stateDir)
 	d.Stdout = os.Stdout
 	d.Stderr = os.Stderr
@@ -412,6 +412,12 @@ func installEmbedded(path string, data []byte) error {
 	}
 	return os.WriteFile(path+".sha256", []byte(expected+"\n"), 0600)
 }
+func newDaemonCommand(path string, args ...string) *exec.Cmd {
+	d := exec.Command(path, args...)
+	d.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	return d
+}
+
 func waitForSocket(ctx context.Context, s string, done <-chan error, timeout time.Duration) error {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
