@@ -3,3 +3,7 @@
 *.test
 *.out
 coverage.out
+/internal/embedded/assets/tailscaled
+/internal/embedded/assets/tailscale
+/internal/embedded/assets/tailscaled.*
+/internal/embedded/assets/tailscale.*

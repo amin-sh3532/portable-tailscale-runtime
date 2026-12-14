@@ -1,45 +1,44 @@
 package main
 
 import (
-	"bufio"
 	"context"
-	"crypto/tls"
-	"encoding/base64"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/amin-sh3532/portable-tailscale-runtime/internal/embedded"
 	"io"
 	"log"
-	"net"
-	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
-	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
-
-	"golang.org/x/net/proxy"
-	"tailscale.com/ipn"
-	"tailscale.com/tailcfg"
-	"tailscale.com/tsnet"
 )
 
 var version = "dev"
+var upstreamVersion = "1.106.5"
 
-type stringList []string
-
-func (s *stringList) String() string     { return strings.Join(*s, ",") }
-func (s *stringList) Set(v string) error { *s = append(*s, v); return nil }
-
-type funnelSpec struct {
-	port   string
-	target *url.URL
+type runtimeConfig struct {
+	hostname, stateDir, socketPath, authKey, loginServer, socks5Server, httpProxy string
+	verbose                                                                       int
+	noLogsNoSupport                                                               bool
 }
+type statusResponse struct {
+	BackendState string
+	Self         struct {
+		HostName string
+		DNSName  string
+		Tags     []string
+	}
+}
+type binaryPaths struct{ tailscaled, tailscale string }
 
 func main() {
 	if len(os.Args) < 2 {
@@ -47,51 +46,64 @@ func main() {
 		os.Exit(2)
 	}
 	switch os.Args[1] {
-	case "version", "--version", "-v":
-		fmt.Printf("portable-ts %s\n", version)
-	case "doctor":
-		doctor()
-	case "run", "up":
-		run(os.Args[2:])
 	case "help", "--help", "-h":
 		usage()
+	case "version", "--version", "-v":
+		fmt.Printf("portable-ts %s (Tailscale %s)\n", version, upstreamVersion)
+	case "doctor":
+		doctor()
+	case "tags":
+		if err := showTags(); err != nil {
+			log.Fatal(err)
+		}
+	case "run", "daemon":
+		if err := run(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
 	default:
-		usage()
-		os.Exit(2)
+		if err := runCLI(os.Args[1:]); err != nil {
+			log.Fatal(err)
+		}
 	}
 }
-
 func usage() {
 	fmt.Printf(`Portable Tailscale Runtime %s
+Embedded upstream Tailscale: %s
 
 Usage:
-  portable-ts run [flags]
+  portable-ts run [flags]       Start isolated userspace Tailscale daemon
+  portable-ts <tailscale args>  Run any official Tailscale CLI command
   portable-ts doctor
   portable-ts version
 
-Run flags:
-  --hostname NAME          Tailnet device hostname
-  --state-dir PATH         Persistent node state directory
-  --auth-key KEY           Tailscale auth key (or TS_AUTHKEY env)
-  --ephemeral              Register as an ephemeral node
-  --ssh-addr ADDR          Tailnet TCP listener for OpenSSH (default :22; empty disables)
-  --ssh-backend ADDR       Loopback OpenSSH backend address (default 127.0.0.1:2222)
-  --funnel PORT=URL        Publish upstream on Funnel; repeat for 443, 8443, 10000
-  --exit-node NODE_ID      Route this runtime's non-tailnet dials through an Exit Node
-  --socks5                 Start built-in localhost SOCKS5 proxy (default true)
-  --http-proxy ADDR        Start localhost HTTP forward proxy (example 127.0.0.1:8080)
+Runtime flags:
+  --hostname NAME               Initial MagicDNS hostname (default: portable-<host>)
+  --state-dir PATH              Persistent state directory
+  --socket PATH                 Private LocalAPI socket path
+  TS_AUTHKEY env                Optional first-enrollment key (never put it in argv)
+  --login-server URL            Optional custom control server
+  --verbose N                   Upstream daemon verbosity (default 0)
+  --socks5-server ADDR          Optional SOCKS5 listener (default disabled)
+  --http-proxy-listen ADDR      Optional HTTP proxy listener (default disabled)
+  --no-logs-no-support          Disable Tailscale log uploads and support
 
 Examples:
-  portable-ts run --hostname portable-node --ssh-addr :22
-  portable-ts run --funnel 443=http://127.0.0.1:3000 --funnel 8443=http://127.0.0.1:8080
-`, version)
-}
+  portable-ts run --hostname portable-altare
+  portable-ts status
+  portable-ts status --json
+  portable-ts tags
+  portable-ts ssh boxd@true-vale
+  portable-ts set --ssh=true
+  portable-ts funnel --help
+  portable-ts exit-node list
 
+Uses official Tailscale userspace networking: no TUN and no host-route changes.
+Node tags, ACLs and SSH policy are controlled by the tailnet control plane.
+This launcher does not assign or hardcode tag names or access rules.
+`, version, upstreamVersion)
+}
 func doctor() {
-	fmt.Printf("portable-ts %s\n", version)
-	fmt.Printf("OS/Arch: %s/%s\n", runtimeGOOS(), runtimeGOARCH())
-	fmt.Printf("UID: %s\n", currentUID())
-	fmt.Printf("TUN required: no\nRoot required: no (for userspace node; local ports and shell permissions still apply)\n")
+	fmt.Printf("portable-ts %s\nEmbedded Tailscale: %s\nPlatform: %s/%s\nNetworking: userspace (no TUN, no host-route changes)\nState: %s\nSocket: %s\n", version, upstreamVersion, runtime.GOOS, runtime.GOARCH, defaultStateDir(), defaultSocketPath())
 	for _, k := range []string{"TS_AUTHKEY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"} {
 		if os.Getenv(k) != "" {
 			fmt.Printf("%s: configured\n", k)
@@ -100,365 +112,317 @@ func doctor() {
 		}
 	}
 }
-
-func runtimeGOOS() string   { return runtime.GOOS }
-func runtimeGOARCH() string { return runtime.GOARCH }
-func currentUID() string {
-	u, err := user.Current()
-	if err != nil {
-		return "unknown"
+func run(args []string) error {
+	c := runtimeConfig{authKey: os.Getenv("TS_AUTHKEY")}
+	_ = os.Unsetenv("TS_AUTHKEY")
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.StringVar(&c.hostname, "hostname", "", "Initial Tailscale hostname")
+	fs.StringVar(&c.stateDir, "state-dir", defaultStateDir(), "Persistent state directory")
+	fs.StringVar(&c.socketPath, "socket", "", "Tailscale LocalAPI Unix socket")
+	fs.StringVar(&c.loginServer, "login-server", "", "Optional custom control server")
+	fs.IntVar(&c.verbose, "verbose", 0, "Upstream daemon verbosity")
+	fs.StringVar(&c.socks5Server, "socks5-server", "", "Optional SOCKS5 listener")
+	fs.StringVar(&c.httpProxy, "http-proxy-listen", "", "Optional HTTP proxy listener")
+	fs.BoolVar(&c.noLogsNoSupport, "no-logs-no-support", false, "Disable log uploads and support")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-	return u.Username
-}
-
-func run(args []string) {
-	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	hostname := fs.String("hostname", "", "Tailnet hostname")
-	stateDir := fs.String("state-dir", "", "Persistent state directory")
-	authKey := fs.String("auth-key", os.Getenv("TS_AUTHKEY"), "Tailscale auth key")
-	ephemeral := fs.Bool("ephemeral", false, "Register as ephemeral node")
-	sshAddr := fs.String("ssh-addr", ":22", "Tailnet TCP listener for OpenSSH; empty disables")
-	sshBackend := fs.String("ssh-backend", "127.0.0.1:2222", "Loopback OpenSSH backend address")
-	exitNode := fs.String("exit-node", "", "Exit Node stable ID")
-	socks := fs.Bool("socks5", true, "Enable built-in SOCKS5 proxy")
-	httpProxyAddr := fs.String("http-proxy", "", "HTTP forward proxy listen address")
-	var funnels stringList
-	fs.Var(&funnels, "funnel", "Funnel mapping PORT=URL; repeat for multiple ports")
-	_ = fs.Parse(args)
-	if *sshAddr != "" {
-		if err := requireLoopback(*sshBackend); err != nil {
-			log.Fatalf("invalid --ssh-backend: %v", err)
-		}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
 	}
-
-	if *hostname == "" {
+	if c.hostname == "" {
 		h, _ := os.Hostname()
-		*hostname = "portable-" + strings.ToLower(strings.ReplaceAll(h, " ", "-"))
+		c.hostname = "portable-" + sanitizeHostname(h)
 	}
-	if *stateDir == "" {
-		base, err := os.UserConfigDir()
-		if err != nil {
-			log.Fatal(err)
-		}
-		*stateDir = filepath.Join(base, "portable-tailscale", *hostname)
+	if c.socketPath == "" {
+		c.socketPath = filepath.Join(c.stateDir, "tailscaled.sock")
 	}
-	if err := os.MkdirAll(*stateDir, 0700); err != nil {
-		log.Fatalf("create state directory: %v", err)
+	if err := ensurePrivateDir(c.stateDir); err != nil {
+		return fmt.Errorf("prepare private state directory: %w", err)
 	}
-	fSpecs, err := parseFunnels(funnels)
+	if err := os.MkdirAll(filepath.Dir(c.socketPath), 0755); err != nil {
+		return err
+	}
+	p, err := extractBinaries(c.stateDir)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
+	stateFile := filepath.Join(c.stateDir, "tailscaled.state")
+	initialized := fileExists(stateFile)
+	da := []string{"--tun=userspace-networking", "--state=" + stateFile, "--statedir=" + c.stateDir, "--socket=" + c.socketPath, "--port=0", "--verbose=" + strconv.Itoa(c.verbose)}
+	if c.socks5Server != "" {
+		da = append(da, "--socks5-server="+c.socks5Server)
+	}
+	if c.httpProxy != "" {
+		da = append(da, "--outbound-http-proxy-listen="+c.httpProxy)
+	}
+	if c.noLogsNoSupport {
+		da = append(da, "--no-logs-no-support")
+	}
+	log.Printf("starting official Tailscale %s in userspace mode; state=%s socket=%s hostname=%s", upstreamVersion, c.stateDir, c.socketPath, c.hostname)
+	d := exec.Command(p.tailscaled, da...)
+	d.Env = setEnv(os.Environ(), "STATE_DIRECTORY", c.stateDir)
+	d.Stdout = os.Stdout
+	d.Stderr = os.Stderr
+	d.Stdin = os.Stdin
+	if err := d.Start(); err != nil {
+		return fmt.Errorf("start tailscaled: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- d.Wait() }()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
-	srv := &tsnet.Server{
-		Dir: *stateDir, Hostname: *hostname, AuthKey: *authKey, Ephemeral: *ephemeral,
-		SystemDial: systemDial,
-		UserLogf:   log.Printf, Logf: log.Printf,
+	if err := waitForSocket(ctx, c.socketPath, done, 25*time.Second); err != nil {
+		_ = d.Process.Kill()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+		return err
 	}
-	defer srv.Close()
-
-	log.Printf("starting embedded Tailscale node hostname=%s state=%s", *hostname, *stateDir)
-	status, err := srv.Up(ctx)
-	if err != nil {
-		log.Fatalf("connect to tailnet: %v", err)
+	state := getBackendState(p.tailscale, c.socketPath)
+	if !initialized || state == "NeedsLogin" || state == "NeedsMachineAuth" {
+		if err := initialUp(p.tailscale, c); err != nil {
+			log.Printf("initial tailscale up: %v", err)
+			log.Printf("daemon remains running; use portable-ts up or approve the device in the admin console")
+		}
+	} else {
+		log.Printf("existing node state detected (backend=%s); preserving preferences", state)
 	}
-	ip4, ip6 := srv.TailscaleIPs()
-	log.Printf("connected: IPv4=%s IPv6=%s", ip4, ip6)
-	if status != nil && status.Self != nil {
-		log.Printf("tailnet node: %s", status.Self.DNSName)
-	}
-	for _, d := range srv.CertDomains() {
-		log.Printf("TLS certificate domain: %s", d)
-	}
-
-	if *exitNode != "" {
-		lc, err := srv.LocalClient()
+	log.Printf("runtime ready; use portable-ts status and portable-ts ssh user@host")
+	select {
+	case err := <-done:
 		if err != nil {
-			log.Fatalf("LocalAPI: %v", err)
+			return fmt.Errorf("tailscaled exited: %w", err)
 		}
-		_, err = lc.EditPrefs(ctx, &ipn.MaskedPrefs{Prefs: ipn.Prefs{ExitNodeID: tailcfg.StableNodeID(*exitNode)}, ExitNodeIDSet: true})
-		if err != nil {
-			log.Fatalf("select Exit Node %q: %v", *exitNode, err)
-		}
-		log.Printf("Exit Node selected for this runtime: %s", *exitNode)
-	}
-
-	if *sshAddr != "" {
-		ln, err := srv.Listen("tcp", *sshAddr)
-		if err != nil {
-			log.Fatalf("OpenSSH TCP listener: %v", err)
-		}
-		log.Printf("Tailnet SSH TCP listener active at %s -> %s (Tailnet TCP ACL + OpenSSH public-key auth)", *sshAddr, *sshBackend)
-		go acceptTCPProxy(ctx, ln, *sshBackend)
-	}
-
-	for _, spec := range fSpecs {
-		ln, err := srv.ListenFunnel("tcp", ":"+spec.port)
-		if err != nil {
-			log.Fatalf("Funnel port %s: %v", spec.port, err)
-		}
-		proxy := httputil.NewSingleHostReverseProxy(spec.target)
-		proxy.ErrorLog = log.Default()
-		go func(port string, l net.Listener, h http.Handler) {
-			log.Printf("Funnel active: https://%s:%s -> %s", firstDomain(srv.CertDomains()), port, spec.target)
-			if err := http.Serve(l, h); err != nil && !errors.Is(err, net.ErrClosed) {
-				log.Printf("Funnel %s stopped: %v", port, err)
-			}
-		}(spec.port, ln, proxy)
-	}
-
-	if *socks {
-		addr, proxyCred, _, err := srv.Loopback()
-		if err != nil {
-			log.Fatalf("start SOCKS5 proxy: %v", err)
-		}
-		log.Printf("SOCKS5 proxy: %s (username=tsnet password=%s)", addr, proxyCred)
-	}
-	if *httpProxyAddr != "" {
-		if err := requireLoopback(*httpProxyAddr); err != nil {
-			log.Fatalf("HTTP proxy: %v", err)
-		}
-		ln, err := net.Listen("tcp", *httpProxyAddr)
-		if err != nil {
-			log.Fatalf("HTTP proxy listen: %v", err)
-		}
-		go func() {
-			log.Printf("HTTP proxy listening on %s", *httpProxyAddr)
-			if err := http.Serve(ln, newHTTPProxy(srv)); err != nil && !errors.Is(err, net.ErrClosed) {
-				log.Printf("HTTP proxy stopped: %v", err)
-			}
-		}()
-	}
-
-	log.Printf("runtime ready; press Ctrl-C to stop")
-	<-ctx.Done()
-	log.Printf("shutting down")
-}
-
-func parseFunnels(values []string) ([]funnelSpec, error) {
-	var out []funnelSpec
-	seen := map[string]bool{}
-	for _, value := range values {
-		p := strings.SplitN(value, "=", 2)
-		if len(p) != 2 {
-			return nil, fmt.Errorf("invalid --funnel %q; expected PORT=URL", value)
-		}
-		port := strings.TrimSpace(p[0])
-		if port != "443" && port != "8443" && port != "10000" {
-			return nil, fmt.Errorf("unsupported Funnel port %s (allowed: 443, 8443, 10000)", port)
-		}
-		if seen[port] {
-			return nil, fmt.Errorf("duplicate Funnel port %s", port)
-		}
-		seen[port] = true
-		u, err := url.Parse(p[1])
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return nil, fmt.Errorf("invalid Funnel upstream URL %q", p[1])
-		}
-		out = append(out, funnelSpec{port: port, target: u})
-	}
-	return out, nil
-}
-
-func firstDomain(ds []string) string {
-	if len(ds) == 0 {
-		return "<pending-domain>"
-	}
-	return ds[0]
-}
-
-// acceptTCPProxy exposes a local TCP service only through the TSNet listener.
-// The listener is protected by the tailnet's TCP ACL; the backend (OpenSSH)
-// performs SSH key authentication, OS-user authorization, and session setup.
-func acceptTCPProxy(ctx context.Context, ln net.Listener, backend string) {
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
-	for {
-		client, err := ln.Accept()
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			log.Printf("SSH TCP accept: %v", err)
-			continue
-		}
-		go func(client net.Conn) {
-			defer client.Close()
-			go func() {
-				<-ctx.Done()
-				_ = client.Close()
-			}()
-			d := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-			upstream, err := d.DialContext(ctx, "tcp", backend)
-			if err != nil {
-				log.Printf("SSH backend dial %s from %s: %v", backend, client.RemoteAddr(), err)
-				return
-			}
-			defer upstream.Close()
-			bridgeTCP(client, upstream)
-		}(client)
-	}
-}
-
-// bridgeTCP transparently relays a full-duplex TCP stream. SSH sessions end
-// when either peer closes its stream, at which point both connections close.
-func bridgeTCP(a, b net.Conn) {
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(b, a); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(a, b); done <- struct{}{} }()
-	<-done
-	_ = a.Close()
-	_ = b.Close()
-	<-done
-}
-
-func requireLoopback(addr string) error {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return fmt.Errorf("expected host:port: %w", err)
-	}
-	if strings.EqualFold(host, "localhost") {
 		return nil
+	case <-ctx.Done():
+		log.Printf("stopping daemon without logging out or deleting node state")
+		_ = d.Process.Signal(syscall.SIGTERM)
+		select {
+		case err := <-done:
+			if err != nil {
+				var ee *exec.ExitError
+				if errors.As(err, &ee) && ee.ExitCode() == 0 {
+					return nil
+				}
+				return err
+			}
+			return nil
+		case <-time.After(10 * time.Second):
+			_ = d.Process.Kill()
+			<-done
+			return errors.New("tailscaled did not stop within 10 seconds")
+		}
 	}
-	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("HTTP proxy must bind to loopback (127.0.0.1 or ::1); got %q", host)
+}
+func extractBinaries(stateDir string) (binaryPaths, error) {
+	db, cb, err := embedded.Binaries()
+	if err != nil {
+		return binaryPaths{}, err
+	}
+	dir := filepath.Join(stateDir, "bin", upstreamVersion, runtime.GOARCH)
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return binaryPaths{}, err
+	}
+	dp, cp := filepath.Join(dir, "tailscaled"), filepath.Join(dir, "tailscale")
+	if err = installEmbedded(dp, db); err != nil {
+		return binaryPaths{}, err
+	}
+	if err = installEmbedded(cp, cb); err != nil {
+		return binaryPaths{}, err
+	}
+	return binaryPaths{dp, cp}, nil
+}
+func installEmbedded(path string, data []byte) error {
+	sum := sha256.Sum256(data)
+	expected := hex.EncodeToString(sum[:])
+	if got, e := os.ReadFile(path + ".sha256"); e == nil && strings.TrimSpace(string(got)) == expected {
+		if st, se := os.Stat(path); se == nil && st.Mode().IsRegular() && st.Size() == int64(len(data)) && st.Mode().Perm()&0111 != 0 {
+			return nil
+		}
+	}
+	tmp := path + ".tmp"
+	if e := os.WriteFile(tmp, data, 0700); e != nil {
+		return e
+	}
+	if e := os.Rename(tmp, path); e != nil {
+		_ = os.Remove(tmp)
+		return e
+	}
+	return os.WriteFile(path+".sha256", []byte(expected+"\n"), 0600)
+}
+func waitForSocket(ctx context.Context, s string, done <-chan error, timeout time.Duration) error {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case e := <-done:
+			if e == nil {
+				return errors.New("tailscaled exited before LocalAPI socket opened")
+			}
+			return fmt.Errorf("tailscaled exited before LocalAPI socket opened: %w", e)
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return fmt.Errorf("timed out waiting for LocalAPI socket %s", s)
+		case <-tick.C:
+			if st, e := os.Stat(s); e == nil && st.Mode()&os.ModeSocket != 0 {
+				return nil
+			}
+		}
+	}
+}
+func getBackendState(cli, socket string) string {
+	out, _ := exec.Command(cli, "--socket="+socket, "status", "--json").CombinedOutput()
+	var s statusResponse
+	_ = json.Unmarshal(out, &s)
+	return s.BackendState
+}
+func initialUp(cli string, c runtimeConfig) error {
+	args := []string{"--socket=" + c.socketPath, "up", "--hostname=" + c.hostname}
+	if c.loginServer != "" {
+		args = append(args, "--login-server="+c.loginServer)
+	}
+	var keyPath string
+	if c.authKey != "" {
+		f, e := os.CreateTemp(filepath.Dir(c.socketPath), ".authkey-*")
+		if e != nil {
+			return e
+		}
+		keyPath = f.Name()
+		if e = f.Chmod(0600); e != nil {
+			f.Close()
+			_ = os.Remove(keyPath)
+			return e
+		}
+		if _, e = io.WriteString(f, c.authKey); e != nil {
+			f.Close()
+			_ = os.Remove(keyPath)
+			return e
+		}
+		if e = f.Close(); e != nil {
+			_ = os.Remove(keyPath)
+			return e
+		}
+		defer os.Remove(keyPath)
+		args = append(args, "--auth-key=file:"+keyPath)
+	}
+	cmd := exec.Command(cli, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Stdin = os.Stdin
+	cmd.Env = os.Environ()
+	if e := cmd.Run(); e != nil {
+		return fmt.Errorf("tailscale up: %w", e)
 	}
 	return nil
 }
 
-type bufferedConn struct {
-	net.Conn
-	reader *bufio.Reader
-}
-
-func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
-
-// systemDial routes control-plane and DERP TCP connections through the host's
-// proxy environment when configured. UDP is deliberately left direct so the
-// Tailscale engine can attempt P2P and otherwise fall back to DERP/TCP.
-func systemDial(ctx context.Context, network, addr string) (net.Conn, error) {
-	d := &net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second}
-	if strings.HasPrefix(network, "udp") {
-		return d.DialContext(ctx, network, addr)
-	}
-	target := &url.URL{Scheme: "https", Host: addr}
-	proxyURL, err := http.ProxyFromEnvironment(&http.Request{URL: target})
+func showTags() error {
+	state := defaultStateDir()
+	p, err := extractBinaries(state)
 	if err != nil {
-		return nil, fmt.Errorf("resolve proxy: %w", err)
+		return err
 	}
-	if proxyURL == nil {
-		return d.DialContext(ctx, network, addr)
+	out, err := exec.Command(p.tailscale, "--socket="+defaultSocketPath(), "status", "--json").Output()
+	if err != nil {
+		return fmt.Errorf("read Tailscale status: %w", err)
 	}
-	switch strings.ToLower(proxyURL.Scheme) {
-	case "socks5", "socks5h":
-		pd, err := proxy.FromURL(proxyURL, d)
-		if err != nil {
-			return nil, err
-		}
-		if cpd, ok := pd.(proxy.ContextDialer); ok {
-			return cpd.DialContext(ctx, "tcp", addr)
-		}
-		return pd.Dial("tcp", addr)
-	case "http", "https":
-		proxyAddr := proxyURL.Host
-		if _, _, splitErr := net.SplitHostPort(proxyAddr); splitErr != nil {
-			port := "80"
-			if proxyURL.Scheme == "https" {
-				port = "443"
-			}
-			proxyAddr = net.JoinHostPort(proxyURL.Hostname(), port)
-		}
-		pc, err := d.DialContext(ctx, "tcp", proxyAddr)
-		if err != nil {
-			return nil, fmt.Errorf("dial HTTP proxy: %w", err)
-		}
-		if proxyURL.Scheme == "https" {
-			host := proxyURL.Hostname()
-			tc := tls.Client(pc, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
-			if err := tc.HandshakeContext(ctx); err != nil {
-				pc.Close()
-				return nil, fmt.Errorf("TLS to HTTP proxy: %w", err)
-			}
-			pc = tc
-		}
-		req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: addr}, Host: addr, Header: make(http.Header)}
-		if proxyURL.User != nil {
-			pass, _ := proxyURL.User.Password()
-			token := base64.StdEncoding.EncodeToString([]byte(proxyURL.User.Username() + ":" + pass))
-			req.Header.Set("Proxy-Authorization", "Basic "+token)
-		}
-		if err := req.Write(pc); err != nil {
-			pc.Close()
-			return nil, fmt.Errorf("write CONNECT: %w", err)
-		}
-		br := bufio.NewReader(pc)
-		resp, err := http.ReadResponse(br, req)
-		if err != nil {
-			pc.Close()
-			return nil, fmt.Errorf("read CONNECT response: %w", err)
-		}
-		if resp.StatusCode != http.StatusOK {
-			pc.Close()
-			return nil, fmt.Errorf("HTTP proxy CONNECT failed: %s", resp.Status)
-		}
-		return &bufferedConn{Conn: pc, reader: br}, nil
-	default:
-		return nil, fmt.Errorf("unsupported proxy scheme %q (supported: http, https, socks5)", proxyURL.Scheme)
+	var st statusResponse
+	if err := json.Unmarshal(out, &st); err != nil {
+		return fmt.Errorf("decode Tailscale status: %w", err)
 	}
+	if st.Self.HostName == "" {
+		return fmt.Errorf("Tailscale node is not logged in or has no self status")
+	}
+	fmt.Printf("Node: %s\nDNS: %s\n", st.Self.HostName, strings.TrimSuffix(st.Self.DNSName, "."))
+	if len(st.Self.Tags) == 0 {
+		fmt.Println("Tags: none assigned by the control plane")
+		return nil
+	}
+	fmt.Println("Tags:")
+	for _, tag := range st.Self.Tags {
+		fmt.Printf("  %s\n", tag)
+	}
+	return nil
 }
 
-func newHTTPProxy(srv *tsnet.Server) http.Handler {
-	transport := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) { return srv.Dial(ctx, network, addr) }}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodConnect {
-			up, err := srv.Dial(r.Context(), "tcp", r.Host)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadGateway)
-				return
-			}
-			hj, ok := w.(http.Hijacker)
-			if !ok {
-				up.Close()
-				http.Error(w, "hijacking unsupported", 500)
-				return
-			}
-			client, rw, err := hj.Hijack()
-			if err != nil {
-				up.Close()
-				return
-			}
-			_, _ = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
-			_ = rw.Flush()
-			go func() { _, _ = io.Copy(up, client); _ = up.Close() }()
-			_, _ = io.Copy(client, up)
-			_ = client.Close()
-			return
+func runCLI(args []string) error {
+	state := defaultStateDir()
+	p, e := extractBinaries(state)
+	if e != nil {
+		return e
+	}
+	cmdArgs := append([]string{"--socket=" + defaultSocketPath()}, args...)
+	cmd := exec.Command(p.tailscale, cmdArgs...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Env = os.Environ()
+	return cmd.Run()
+}
+
+func setEnv(env []string, key, value string) []string {
+	prefix := key + "="
+	for i, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			env[i] = prefix + value
+			return env
 		}
-		out := r.Clone(r.Context())
-		out.RequestURI = ""
-		if out.URL.Scheme == "" {
-			out.URL.Scheme = "http"
+	}
+	return append(env, prefix+value)
+}
+
+func defaultStateDir() string {
+	if v := os.Getenv("PORTABLE_TS_STATE_DIR"); v != "" {
+		return v
+	}
+	if v := os.Getenv("XDG_STATE_HOME"); v != "" {
+		return filepath.Join(v, "portable-ts")
+	}
+	h, e := os.UserHomeDir()
+	if e != nil || h == "" {
+		return filepath.Join(os.TempDir(), "portable-ts")
+	}
+	return filepath.Join(h, ".local", "state", "portable-ts")
+}
+func defaultSocketPath() string {
+	if v := os.Getenv("PORTABLE_TS_SOCKET"); v != "" {
+		return v
+	}
+	if s, e := os.Stat("/run/portable-ts/tailscaled.sock"); e == nil && s.Mode()&os.ModeSocket != 0 {
+		return "/run/portable-ts/tailscaled.sock"
+	}
+	return filepath.Join(defaultStateDir(), "tailscaled.sock")
+}
+func ensurePrivateDir(path string) error {
+	if err := os.MkdirAll(path, 0700); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0700)
+}
+
+func fileExists(p string) bool { _, e := os.Stat(p); return e == nil }
+func sanitizeHostname(h string) string {
+	h = strings.ToLower(h)
+	var b strings.Builder
+	for _, r := range h {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' {
+			b.WriteRune(r)
+		} else if r == ' ' || r == '_' || r == '.' {
+			b.WriteByte('-')
 		}
-		if out.URL.Host == "" {
-			out.URL.Host = r.Host
-		}
-		resp, err := transport.RoundTrip(out)
-		if err != nil {
-			http.Error(w, err.Error(), 502)
-			return
-		}
-		defer resp.Body.Close()
-		for k, vv := range resp.Header {
-			for _, v := range vv {
-				w.Header().Add(k, v)
-			}
-		}
-		w.WriteHeader(resp.StatusCode)
-		_, _ = io.Copy(w, resp.Body)
-	})
+	}
+	v := strings.Trim(b.String(), "-")
+	if v == "" {
+		return "node"
+	}
+	if len(v) > 48 {
+		v = v[:48]
+	}
+	return v
 }

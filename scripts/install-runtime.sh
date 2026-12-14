@@ -1,51 +1,62 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
 usage() {
   echo "Usage: sudo $0 <portable-ts-linux-amd64-binary> [tailnet-hostname]" >&2
-  echo "Installs /usr/local/bin/portable-ts and a systemd unit; does not start/enable it." >&2
+  echo "Installs the portable launcher and isolated userspace Tailscale service." >&2
 }
-
 if [[ ${EUID} -ne 0 ]]; then echo "Run as root." >&2; exit 1; fi
 if [[ $# -lt 1 || $# -gt 2 ]]; then usage; exit 2; fi
 BIN=$1
-HOSTNAME=${2:-$(hostname -s)}
+HOSTNAME=${2:-portable-$(hostname -s | tr '[:upper:]' '[:lower:]')}
 if [[ ! -f $BIN || ! -x $BIN ]]; then echo "Binary not found or not executable: $BIN" >&2; exit 1; fi
 if [[ ! $HOSTNAME =~ ^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$ ]]; then echo "Invalid Tailscale hostname: $HOSTNAME" >&2; exit 2; fi
-if [[ ! -f /etc/systemd/system/portable-ts-sshd.service ]]; then
-  echo "Install the isolated OpenSSH backend first: scripts/install-openssh-backend.sh <existing-linux-user>" >&2
-  exit 1
-fi
-
 if ! getent passwd portable-ts >/dev/null; then
   useradd --system --user-group --home-dir /var/lib/portable-ts --no-create-home --shell /usr/sbin/nologin portable-ts
 fi
 install -o root -g root -m 0755 "$BIN" /usr/local/bin/portable-ts
+DOC_DIR=/usr/share/doc/portable-ts
+install -d -o root -g root -m 0755 "$DOC_DIR"
+BIN_DIR="$(cd "$(dirname "$BIN")" && pwd)"
+for NOTICE in TAILSCALE-LICENSE THIRD_PARTY_NOTICES.md; do
+  if [[ -f "$BIN_DIR/$NOTICE" ]]; then install -o root -g root -m 0644 "$BIN_DIR/$NOTICE" "$DOC_DIR/$NOTICE"; fi
+done
+install -d -o portable-ts -g portable-ts -m 0700 /var/lib/portable-ts
 install -d -o root -g root -m 0755 /etc/portable-ts
 if [[ ! -f /etc/portable-ts/runtime.env ]]; then
   cat > /etc/portable-ts/runtime.env <<ENV
 PORTABLE_TS_HOSTNAME=${HOSTNAME}
-# Optional: set TS_AUTHKEY=... for non-interactive enrollment.
-# Optional: set PORTABLE_TS_EXTRA_ARGS="--funnel 443=http://127.0.0.1:3000"
+# Optional: TS_AUTHKEY=... (stored only in this root-readable environment file).
+# Optional: PORTABLE_TS_STATE_DIR=/var/lib/portable-ts
+# Optional: PORTABLE_TS_SOCKET=/run/portable-ts/tailscaled.sock
 ENV
 fi
 chown root:portable-ts /etc/portable-ts/runtime.env
 chmod 0640 /etc/portable-ts/runtime.env
 install -o root -g root -m 0644 deploy/portable-ts.service /etc/systemd/system/portable-ts.service
 systemctl daemon-reload
-
 cat <<EOF2
 Portable Tailscale Runtime installed.
   Binary: /usr/local/bin/portable-ts
-  PATH: available system-wide
+  Embedded: upstream tailscaled + tailscale CLI
+  Networking: userspace (no TUN, no host route changes)
   Service: portable-ts.service (NOT enabled or started)
-  Runtime user: portable-ts (unprivileged)
-  State: /var/lib/portable-ts/state
+  Runtime user: portable-ts
+  State: /var/lib/portable-ts
+  LocalAPI socket: /run/portable-ts/tailscaled.sock
   Environment: /etc/portable-ts/runtime.env
-  SSH backend dependency: portable-ts-sshd.service
+  Notices: /usr/share/doc/portable-ts (when included beside the binary)
 
-Review /etc/portable-ts/runtime.env, then start with:
+Review the hostname and optional auth key, then:
   systemctl enable --now portable-ts.service
 
-If TS_AUTHKEY is not set, inspect the service journal for the interactive login URL.
+Commands:
+  portable-ts status
+  portable-ts status --json
+  portable-ts tags
+  portable-ts ssh <user>@<host>
+  portable-ts set --ssh=true
+  portable-ts funnel --help
+
+Tags, ACLs, SSH policy, and device approval remain controlled by the
+Tailscale admin console. This installer does not assign any tags.
 EOF2

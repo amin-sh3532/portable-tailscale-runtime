@@ -1,155 +1,75 @@
 package main
 
 import (
-	"bufio"
-	"context"
-	"fmt"
-	"io"
-	"net"
-	"net/http"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
-	"time"
 )
 
-func TestParseFunnels(t *testing.T) {
-	got, err := parseFunnels([]string{"443=http://127.0.0.1:3000", "8443=https://127.0.0.1:8443"})
+func TestSanitizeHostname(t *testing.T) {
+	tests := map[string]string{
+		"Altare":             "altare",
+		"my host_name.local": "my-host-name-local",
+		"---":                "node",
+		"Boxd":               "boxd",
+	}
+	for input, want := range tests {
+		if got := sanitizeHostname(input); got != want {
+			t.Errorf("sanitizeHostname(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestDefaultStateDirUsesXDG(t *testing.T) {
+	t.Setenv("PORTABLE_TS_STATE_DIR", "")
+	t.Setenv("XDG_STATE_HOME", "/tmp/user-state")
+	if got, want := defaultStateDir(), filepath.Join("/tmp/user-state", "portable-ts"); got != want {
+		t.Fatalf("defaultStateDir() = %q, want %q", got, want)
+	}
+}
+
+func TestDefaultSocketPathPrefersEnvironment(t *testing.T) {
+	t.Setenv("PORTABLE_TS_SOCKET", "/tmp/custom/tailscaled.sock")
+	if got := defaultSocketPath(); got != "/tmp/custom/tailscaled.sock" {
+		t.Fatalf("defaultSocketPath() = %q", got)
+	}
+}
+
+func TestSetEnvReplacesExistingValue(t *testing.T) {
+	got := setEnv([]string{"PATH=/bin", "STATE_DIRECTORY=/old"}, "STATE_DIRECTORY", "/new")
+	if len(got) != 2 || got[1] != "STATE_DIRECTORY=/new" {
+		t.Fatalf("setEnv returned %#v", got)
+	}
+}
+
+func TestStatusResponseReadsControlPlaneTags(t *testing.T) {
+	input := []byte(`{"BackendState":"Running","Self":{"HostName":"portable-node","DNSName":"portable-node.example.ts.net.","Tags":["tag:sample"]}}`)
+	var status statusResponse
+	if err := json.Unmarshal(input, &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.BackendState != "Running" || status.Self.HostName != "portable-node" {
+		t.Fatalf("unexpected status: %#v", status)
+	}
+	if len(status.Self.Tags) != 1 || status.Self.Tags[0] != "tag:sample" {
+		t.Fatalf("unexpected self tags: %#v", status.Self.Tags)
+	}
+}
+
+func TestEnsurePrivateDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got[0].port != "443" || got[1].port != "8443" {
-		t.Fatalf("unexpected result: %#v", got)
-	}
-}
-
-func TestParseFunnelsRejectsUnsupportedPort(t *testing.T) {
-	if _, err := parseFunnels([]string{"8080=http://127.0.0.1:3000"}); err == nil {
-		t.Fatal("expected unsupported port error")
-	}
-}
-
-func TestParseFunnelsRejectsDuplicatePort(t *testing.T) {
-	if _, err := parseFunnels([]string{"443=http://127.0.0.1:3000", "443=http://127.0.0.1:4000"}); err == nil {
-		t.Fatal("expected duplicate port error")
-	}
-}
-
-func TestParseFunnelsRejectsInvalidUpstream(t *testing.T) {
-	if _, err := parseFunnels([]string{"443=127.0.0.1:3000"}); err == nil {
-		t.Fatal("expected invalid upstream error")
-	}
-}
-
-func TestRequireLoopback(t *testing.T) {
-	for _, addr := range []string{"127.0.0.1:8080", "[::1]:8080", "localhost:8080"} {
-		if err := requireLoopback(addr); err != nil {
-			t.Errorf("%s: %v", addr, err)
-		}
-	}
-	for _, addr := range []string{"0.0.0.0:8080", "192.0.2.1:8080"} {
-		if err := requireLoopback(addr); err == nil {
-			t.Errorf("expected %s to be rejected", addr)
-		}
-	}
-}
-
-func TestSystemDialHTTPConnectProxy(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	proxyURL := "http://" + ln.Addr().String()
-	for _, key := range []string{"HTTPS_PROXY", "https_proxy"} {
-		t.Setenv(key, proxyURL)
-	}
-	for _, key := range []string{"HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
-		t.Setenv(key, "")
-	}
-	serverErr := make(chan error, 1)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			serverErr <- err
-			return
-		}
-		defer c.Close()
-		br := bufio.NewReader(c)
-		req, err := http.ReadRequest(br)
-		if err != nil {
-			serverErr <- err
-			return
-		}
-		if req.Method != http.MethodConnect || req.Host != "example.invalid:443" {
-			serverErr <- fmt.Errorf("unexpected CONNECT request: %s %s", req.Method, req.Host)
-			return
-		}
-		if _, err := io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
-			serverErr <- err
-			return
-		}
-		b := make([]byte, 4)
-		if _, err := io.ReadFull(br, b); err != nil {
-			serverErr <- err
-			return
-		}
-		_, err = c.Write(b)
-		serverErr <- err
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	conn, err := systemDial(ctx, "tcp", "example.invalid:443")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	if _, err := io.WriteString(conn, "ping"); err != nil {
-		t.Fatal(err)
-	}
-	got := make([]byte, 4)
-	if _, err := io.ReadFull(conn, got); err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "ping" {
-		t.Fatalf("got %q, want ping", got)
-	}
-	if err := <-serverErr; err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestBridgeTCPFullDuplex(t *testing.T) {
-	clientProxy, client := net.Pipe()
-	backendProxy, backend := net.Pipe()
-	defer client.Close()
-	defer backend.Close()
-	go bridgeTCP(clientProxy, backendProxy)
-	go func() {
-		buf := make([]byte, 4)
-		if _, err := io.ReadFull(backend, buf); err == nil {
-			_, _ = backend.Write(buf)
-		}
-	}()
-	if _, err := io.WriteString(client, "ping"); err != nil {
-		t.Fatal(err)
-	}
-	got := make([]byte, 4)
-	if _, err := io.ReadFull(client, got); err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "ping" {
-		t.Fatalf("got %q, want ping", got)
-	}
-}
-
-func TestOpenSSHBackendMustBeLoopback(t *testing.T) {
-	for _, addr := range []string{"127.0.0.1:2222", "[::1]:2222", "localhost:2222"} {
-		if err := requireLoopback(addr); err != nil {
-			t.Errorf("expected %s to be accepted: %v", addr, err)
-		}
-	}
-	for _, addr := range []string{"0.0.0.0:2222", "192.0.2.1:2222", "example.com:2222"} {
-		if err := requireLoopback(addr); err == nil {
-			t.Errorf("expected %s to be rejected", addr)
-		}
+	if got := st.Mode().Perm(); got != 0700 {
+		t.Fatalf("state directory mode = %04o, want 0700", got)
 	}
 }

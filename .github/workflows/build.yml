@@ -21,6 +21,11 @@ jobs:
         run: go vet ./...
       - name: Build Linux binaries
         run: VERSION=ci scripts/build-linux.sh
+      - name: Smoke test embedded CLI
+        run: |
+          dist/portable-ts-linux-amd64 version
+          dist/portable-ts-linux-amd64 doctor
+          dist/portable-ts-linux-amd64 licenses | grep -q "tailscale.com/licenses/tailscale"
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -29,3 +34,5 @@ jobs:
             dist/portable-ts-linux-amd64
             dist/portable-ts-linux-arm64
             dist/SHA256SUMS
+            dist/TAILSCALE-LICENSE
+            dist/THIRD_PARTY_NOTICES.md

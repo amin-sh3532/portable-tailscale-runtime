@@ -1,32 +1,32 @@
 # Engineering Roadmap
 
-## Current prototype (0.1.0)
+## Architecture (0.2.0-rc line)
 
-- Official TSNet v1.106.5 embedded in one Go executable.
-- Rootless userspace node with persistent state.
-- Tailnet TCP SSH ingress bridged to a loopback-only OpenSSH backend; standard key authentication, Linux accounts, shell, PTY, SFTP/SCP and forwarding.
-- Isolated OpenSSH backend systemd unit and installer; host `ssh.service` and `ssh.socket` remain untouched.
-- System-wide binary installer and unprivileged `portable-ts.service` unit.
-- Multi-port Funnel listeners sharing one node hostname.
-- Per-runtime Exit Node selection.
-- Loopback SOCKS5 and HTTP forward proxy.
-- Direct UDP plus proxy-aware TCP system dials (HTTP CONNECT / SOCKS5).
-- Static Linux AMD64 and ARM64 artifacts.
+- Embed official upstream tailscaled and tailscale binaries, built from pinned Tailscale source.
+- Run the daemon in userspace networking mode with an independent state directory and LocalAPI socket.
+- Keep host TUN devices and host route changes out of the portable profile.
+- Delegate ACLs, grants, SSH policy, node tags, Funnel policy, and device approval to the tailnet control plane and official daemon.
+- Expose the full upstream CLI through the portable-ts launcher.
+- Keep optional SOCKS5 and HTTP proxy listeners disabled by default to avoid conflicts with existing Tailscale processes.
+- Build Linux AMD64 and ARM64 artifacts with embedded upstream binaries and SHA256 checksums.
 
-## Known gaps before calling this production-ready
+## Validation gates before release
 
-1. Validate the OpenSSH-over-TSNet path end-to-end on the target tailnet, including TCP ACL denial, key authentication, PTY, SFTP/SCP, and port forwarding.
-2. Test the complete enrollment, peer SSH, Funnel, and Exit Node flows on a disposable tailnet. Build success is not network validation.
-3. Test DERP fallback through HTTP CONNECT and SOCKS5 in UDP-blocked and proxy-only environments.
-4. Add optional structured SSH connection audit events and a supported user-management workflow; OpenSSH owns session lifecycle, PTY, SFTP and OS-user isolation.
-5. Add a local management socket/API for status and live changes without restarting the node.
-6. Evaluate memory, CPU, binary size, startup latency, and connection reliability on Alpine, iSH, and representative sandbox runtimes.
-7. Investigate Tailscale feature parity beyond SSH/Funnel/Exit Node: Taildrop, Serve, subnet routes, device posture, app connectors, and diagnostics. Include only features that can work without host privileges.
-8. Define a reproducible update strategy for upstream Tailscale releases and security fixes.
+1. Build and test both architectures from the pinned upstream source.
+2. Verify embedded daemon and CLI versions match the pinned Tailscale version.
+3. Verify isolated LocalAPI socket and state directory; do not touch any pre-existing tailscaled process or state.
+4. Verify userspace mode starts without creating a TUN interface or changing host routes.
+5. Enroll a disposable or explicitly approved node and confirm Admin Console-assigned tags appear in official status output.
+6. From a node carrying the Admin Console-assigned source tag, connect to a destination carrying the Admin Console-assigned SSH tag using portable-ts ssh.
+7. Verify both TCP grants and SSH policy are enforced by the destination's official Tailscale daemon. Test permitted and denied source identities.
+8. Verify Funnel, Serve, and Exit Node features through the upstream CLI where environment and tailnet policy permit.
+9. Record RAM, CPU, binary size, startup time, and DERP/direct connectivity on Altare and botkeep.
+10. Publish a GitHub pre-release only after the user explicitly approves publication.
 
-## Design constraints
+## Deliberate constraints
 
-- Never require a host TUN interface for the restricted-mode profile.
-- Never claim system-wide routing when only `tsnet.Server.Dial` is routed.
-- Never expose local proxy listeners on non-loopback interfaces by default.
-- Do not silently run SSH commands as a different OS user than the process identity.
+- Do not hardcode tag names, ACL rules, SSH policy, or identity decisions.
+- Do not silently join an existing logged-out Tailscale installation or reuse its state.
+- Do not claim kernel-mode VPN routing in userspace mode.
+- Do not enable Tailscale SSH server mode unless explicitly configured.
+- Do not claim end-to-end ACL or SSH-policy validation from build success alone.
