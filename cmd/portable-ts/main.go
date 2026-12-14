@@ -32,10 +32,15 @@ type runtimeConfig struct {
 }
 type statusResponse struct {
 	BackendState string
+	Health       []string
+	TUN          bool
 	Self         struct {
-		HostName string
-		DNSName  string
-		Tags     []string
+		HostName     string
+		DNSName      string
+		TailscaleIPs []string
+		Tags         []string
+		Online       bool
+		Relay        string
 	}
 }
 type binaryPaths struct{ tailscaled, tailscale string }
@@ -111,7 +116,80 @@ func doctor() {
 			fmt.Printf("%s: not set\n", k)
 		}
 	}
+	printKernelUDPBufferLimits()
+
+	socket := defaultSocketPath()
+	if st, err := os.Stat(socket); err != nil || st.Mode()&os.ModeSocket == 0 {
+		fmt.Println("Daemon: not running (LocalAPI socket unavailable)")
+		return
+	}
+	p, err := extractBinaries(defaultStateDir())
+	if err != nil {
+		fmt.Printf("Live diagnostics: unavailable (extract embedded CLI: %v)\n", err)
+		return
+	}
+	out, err := exec.Command(p.tailscale, "--socket="+socket, "status", "--json").Output()
+	if err != nil {
+		fmt.Printf("Daemon: LocalAPI query failed (%v)\n", err)
+		return
+	}
+	var st statusResponse
+	if err := json.Unmarshal(out, &st); err != nil {
+		fmt.Printf("Daemon: could not decode LocalAPI status (%v)\n", err)
+		return
+	}
+	fmt.Printf("Backend state: %s\n", st.BackendState)
+	if st.Self.HostName != "" {
+		fmt.Printf("Node: %s\nDNS: %s\n", st.Self.HostName, strings.TrimSuffix(st.Self.DNSName, "."))
+		if len(st.Self.TailscaleIPs) > 0 {
+			fmt.Printf("Tailscale IPs: %s\n", strings.Join(st.Self.TailscaleIPs, ", "))
+		}
+		fmt.Printf("Online: %t\n", st.Self.Online)
+		if st.Self.Relay != "" {
+			fmt.Printf("DERP relay: %s\n", st.Self.Relay)
+		}
+		if len(st.Self.Tags) == 0 {
+			fmt.Println("Tags: none assigned by the control plane")
+		} else {
+			fmt.Printf("Tags: %s\n", strings.Join(st.Self.Tags, ", "))
+		}
+	} else {
+		fmt.Println("Node: not enrolled")
+	}
+	if st.TUN {
+		fmt.Println("TUN: enabled")
+	} else {
+		fmt.Println("TUN: disabled (expected in userspace mode)")
+	}
+	if prefs, err := exec.Command(p.tailscale, "--socket="+socket, "debug", "prefs").Output(); err == nil {
+		var pref struct{ RunSSH bool }
+		if json.Unmarshal(prefs, &pref) == nil {
+			if pref.RunSSH {
+				fmt.Println("Tailscale SSH server: enabled")
+			} else {
+				fmt.Println("Tailscale SSH server: disabled")
+			}
+		}
+	}
+	if len(st.Health) == 0 {
+		fmt.Println("Control-plane health: no warnings")
+	} else {
+		fmt.Println("Control-plane health warnings:")
+		for _, warning := range st.Health {
+			fmt.Printf("  - %s\n", warning)
+		}
+	}
 }
+func printKernelUDPBufferLimits() {
+	for _, name := range []string{"rmem_default", "rmem_max", "wmem_default", "wmem_max"} {
+		path := filepath.Join("/proc/sys/net/core", name)
+		value, err := os.ReadFile(path)
+		if err == nil {
+			fmt.Printf("Kernel UDP socket buffer %s: %s\n", name, strings.TrimSpace(string(value)))
+		}
+	}
+}
+
 func run(args []string) error {
 	c := runtimeConfig{authKey: os.Getenv("TS_AUTHKEY")}
 	_ = os.Unsetenv("TS_AUTHKEY")
@@ -128,6 +206,7 @@ func run(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	hostnameProvided := flagWasSet(fs, "hostname")
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
 	}
@@ -188,6 +267,11 @@ func run(args []string) error {
 			log.Printf("daemon remains running; use portable-ts up or approve the device in the admin console")
 		}
 	} else {
+		if hostnameProvided {
+			if err := setHostname(p.tailscale, c.socketPath, c.hostname); err != nil {
+				return fmt.Errorf("apply configured hostname: %w", err)
+			}
+		}
 		log.Printf("existing node state detected (backend=%s); preserving preferences", state)
 	}
 	log.Printf("runtime ready; use portable-ts status and portable-ts ssh user@host")
@@ -282,6 +366,24 @@ func getBackendState(cli, socket string) string {
 	_ = json.Unmarshal(out, &s)
 	return s.BackendState
 }
+
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+func setHostname(cli, socket, hostname string) error {
+	cmd := exec.Command(cli, "--socket="+socket, "set", "--hostname="+hostname)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
 func initialUp(cli string, c runtimeConfig) error {
 	args := []string{"--socket=" + c.socketPath, "up", "--hostname=" + c.hostname}
 	if c.loginServer != "" {

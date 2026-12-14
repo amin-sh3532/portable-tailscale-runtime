@@ -16,11 +16,12 @@ trap 'rm -f "$ASSET_DIR/tailscaled" "$ASSET_DIR/tailscale"' EXIT
 for ARCH in amd64 arm64; do
   echo "Building upstream Tailscale ${TAILSCALE_VERSION} for linux/${ARCH}"
   rm -f "$ASSET_DIR/tailscaled" "$ASSET_DIR/tailscale"
+  UPSTREAM_LDFLAGS="-s -w -buildid= -X tailscale.com/version.longStamp=${TAILSCALE_MOD_VERSION} -X tailscale.com/version.shortStamp=${TAILSCALE_MOD_VERSION}"
   CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -mod=mod -tags ts_omit_unixsocketidentity -trimpath \
-    -ldflags="-s -w -buildid=" \
+    -ldflags="$UPSTREAM_LDFLAGS" \
     -o "$ASSET_DIR/tailscaled" tailscale.com/cmd/tailscaled
   CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -mod=mod -tags ts_omit_unixsocketidentity -trimpath \
-    -ldflags="-s -w -buildid=" \
+    -ldflags="$UPSTREAM_LDFLAGS" \
     -o "$ASSET_DIR/tailscale" tailscale.com/cmd/tailscale
   echo "Embedding upstream daemon and CLI into portable-ts"
   CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -tags "portable_embed,ts_omit_unixsocketidentity" -trimpath \

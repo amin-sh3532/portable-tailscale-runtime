@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -71,5 +73,66 @@ func TestEnsurePrivateDir(t *testing.T) {
 	}
 	if got := st.Mode().Perm(); got != 0700 {
 		t.Fatalf("state directory mode = %04o, want 0700", got)
+	}
+}
+
+func TestStatusResponseIncludesRestrictedRuntimeDiagnostics(t *testing.T) {
+	input := []byte(`{"BackendState":"Running","TUN":false,"Health":["SSH policy denies access"],"Self":{"HostName":"altare","DNSName":"altare-1.example.ts.net.","TailscaleIPs":["100.64.0.1"],"Tags":["tag:co-admin"],"Online":true,"Relay":"ams"}}`)
+	var status statusResponse
+	if err := json.Unmarshal(input, &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.BackendState != "Running" || status.TUN {
+		t.Fatalf("unexpected runtime state: %#v", status)
+	}
+	if len(status.Health) != 1 || status.Health[0] != "SSH policy denies access" {
+		t.Fatalf("unexpected health warnings: %#v", status.Health)
+	}
+	if status.Self.HostName != "altare" || status.Self.DNSName != "altare-1.example.ts.net." || !status.Self.Online || status.Self.Relay != "ams" {
+		t.Fatalf("unexpected self diagnostics: %#v", status.Self)
+	}
+	if len(status.Self.TailscaleIPs) != 1 || status.Self.TailscaleIPs[0] != "100.64.0.1" || len(status.Self.Tags) != 1 || status.Self.Tags[0] != "tag:co-admin" {
+		t.Fatalf("unexpected node identity: %#v", status.Self)
+	}
+}
+
+func TestFlagWasSet(t *testing.T) {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.String("hostname", "default-host", "")
+	if err := fs.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+	if flagWasSet(fs, "hostname") {
+		t.Fatal("hostname should not be marked explicit when the default is used")
+	}
+	fs = flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.String("hostname", "default-host", "")
+	if err := fs.Parse([]string{"--hostname=altare-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if !flagWasSet(fs, "hostname") {
+		t.Fatal("hostname should be marked explicit when supplied")
+	}
+}
+
+func TestSetHostnameInvokesUpstreamSet(t *testing.T) {
+	dir := t.TempDir()
+	argsPath := filepath.Join(dir, "args.txt")
+	cliPath := filepath.Join(dir, "fake-tailscale")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGS_PATH\"\n"
+	if err := os.WriteFile(cliPath, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARGS_PATH", argsPath)
+	if err := setHostname(cliPath, "/tmp/test.sock", "altare-2"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "--socket=/tmp/test.sock\nset\n--hostname=altare-2\n"
+	if strings.ReplaceAll(string(got), "\r\n", "\n") != want {
+		t.Fatalf("upstream args = %q, want %q", got, want)
 	}
 }
