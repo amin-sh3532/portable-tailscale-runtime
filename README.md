@@ -93,3 +93,5 @@ The service uses a separate LocalAPI socket and state file; it does not connect 
 Run go test ./... and go vet ./....
 
 The portable wrapper is intentionally small. Networking, SSH protocol, ACL enforcement, Funnel, Serve, and the other supported Tailscale features remain upstream implementations rather than reimplementations in this repository.
+
+Altare application-DNS verification: an application using SOCKS5 remote-DNS mode (socks5h / --socks5-hostname) successfully resolved a tailnet MagicDNS hostname and reached the peer's Tailscale SSH endpoint. Applications that need MagicDNS can use SOCKS5h. The container's ordinary OS resolver remains separate and may still return public ts.net edge addresses because no-TUN mode does not install MagicDNS into the host/container resolver.
