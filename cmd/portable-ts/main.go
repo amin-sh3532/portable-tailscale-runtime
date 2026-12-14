@@ -116,6 +116,7 @@ func doctor() {
 			fmt.Printf("%s: not set\n", k)
 		}
 	}
+	printKernelUDPBufferLimits()
 
 	socket := defaultSocketPath()
 	if st, err := os.Stat(socket); err != nil || st.Mode()&os.ModeSocket == 0 {
@@ -179,6 +180,16 @@ func doctor() {
 		}
 	}
 }
+func printKernelUDPBufferLimits() {
+	for _, name := range []string{"rmem_default", "rmem_max", "wmem_default", "wmem_max"} {
+		path := filepath.Join("/proc/sys/net/core", name)
+		value, err := os.ReadFile(path)
+		if err == nil {
+			fmt.Printf("Kernel UDP socket buffer %s: %s\n", name, strings.TrimSpace(string(value)))
+		}
+	}
+}
+
 func run(args []string) error {
 	c := runtimeConfig{authKey: os.Getenv("TS_AUTHKEY")}
 	_ = os.Unsetenv("TS_AUTHKEY")
