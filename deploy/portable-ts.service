@@ -1,0 +1,33 @@
+[Unit]
+Description=Portable Tailscale Runtime
+Documentation=https://github.com/amin-sh3532/portable-tailscale-runtime
+Wants=network-online.target
+After=network-online.target portable-ts-sshd.service
+Requires=portable-ts-sshd.service
+
+[Service]
+Type=simple
+User=portable-ts
+Group=portable-ts
+EnvironmentFile=-/etc/portable-ts/runtime.env
+StateDirectory=portable-ts
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/portable-ts run --hostname ${PORTABLE_TS_HOSTNAME} --state-dir /var/lib/portable-ts/state --ssh-addr :22 --ssh-backend 127.0.0.1:2222 --socks5=false $PORTABLE_TS_EXTRA_ARGS
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/portable-ts
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

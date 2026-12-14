@@ -15,7 +15,6 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"os/user"
 	"path/filepath"
@@ -24,12 +23,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/creack/pty"
-	"github.com/pkg/sftp"
 	"golang.org/x/net/proxy"
-	_ "tailscale.com/feature/ssh"
 	"tailscale.com/ipn"
-	"tailscale.com/ssh/tailssh"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 )
@@ -79,8 +74,8 @@ Run flags:
   --state-dir PATH         Persistent node state directory
   --auth-key KEY           Tailscale auth key (or TS_AUTHKEY env)
   --ephemeral              Register as an ephemeral node
-  --ssh-addr ADDR          Enable identity-authenticated SSH listener (default :22; empty disables)
-  --ssh-allow LOGIN        Allowed Tailscale login; repeatable, default follows Tailnet TCP ACL
+  --ssh-addr ADDR          Tailnet TCP listener for OpenSSH (default :22; empty disables)
+  --ssh-backend ADDR       Loopback OpenSSH backend address (default 127.0.0.1:2222)
   --funnel PORT=URL        Publish upstream on Funnel; repeat for 443, 8443, 10000
   --exit-node NODE_ID      Route this runtime's non-tailnet dials through an Exit Node
   --socks5                 Start built-in localhost SOCKS5 proxy (default true)
@@ -122,14 +117,19 @@ func run(args []string) {
 	stateDir := fs.String("state-dir", "", "Persistent state directory")
 	authKey := fs.String("auth-key", os.Getenv("TS_AUTHKEY"), "Tailscale auth key")
 	ephemeral := fs.Bool("ephemeral", false, "Register as ephemeral node")
-	sshAddr := fs.String("ssh-addr", ":22", "Tailscale SSH listener address; empty disables")
-	sshAllow := fs.String("ssh-allow", "", "Comma-separated allowed Tailscale login names")
+	sshAddr := fs.String("ssh-addr", ":22", "Tailnet TCP listener for OpenSSH; empty disables")
+	sshBackend := fs.String("ssh-backend", "127.0.0.1:2222", "Loopback OpenSSH backend address")
 	exitNode := fs.String("exit-node", "", "Exit Node stable ID")
 	socks := fs.Bool("socks5", true, "Enable built-in SOCKS5 proxy")
 	httpProxyAddr := fs.String("http-proxy", "", "HTTP forward proxy listen address")
 	var funnels stringList
 	fs.Var(&funnels, "funnel", "Funnel mapping PORT=URL; repeat for multiple ports")
 	_ = fs.Parse(args)
+	if *sshAddr != "" {
+		if err := requireLoopback(*sshBackend); err != nil {
+			log.Fatalf("invalid --ssh-backend: %v", err)
+		}
+	}
 
 	if *hostname == "" {
 		h, _ := os.Hostname()
@@ -149,13 +149,6 @@ func run(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	allowed := make(map[string]bool)
-	for _, v := range strings.Split(*sshAllow, ",") {
-		if v = strings.TrimSpace(v); v != "" {
-			allowed[strings.ToLower(v)] = true
-		}
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -163,14 +156,6 @@ func run(args []string) {
 		Dir: *stateDir, Hostname: *hostname, AuthKey: *authKey, Ephemeral: *ephemeral,
 		SystemDial: systemDial,
 		UserLogf:   log.Printf, Logf: log.Printf,
-	}
-	if *sshAddr != "" {
-		srv.SSHAuthCallback = func(_ tailcfg.NodeView, profile tailcfg.UserProfile) bool {
-			if len(allowed) == 0 {
-				return true
-			}
-			return allowed[strings.ToLower(profile.LoginName)]
-		}
 	}
 	defer srv.Close()
 
@@ -201,15 +186,12 @@ func run(args []string) {
 	}
 
 	if *sshAddr != "" {
-		ln, err := srv.ListenSSH(*sshAddr)
+		ln, err := srv.Listen("tcp", *sshAddr)
 		if err != nil {
-			log.Fatalf("SSH listener: %v", err)
+			log.Fatalf("OpenSSH TCP listener: %v", err)
 		}
-		log.Printf("Tailscale-identity SSH listener active at %s", *sshAddr)
-		if len(allowed) == 0 {
-			log.Printf("WARNING: TSNet ListenSSH enforces Tailnet TCP ACL only; it does not apply the Tailnet SSHPolicy. Use --ssh-allow to add a login-name allowlist.")
-		}
-		go acceptSSH(ctx, ln)
+		log.Printf("Tailnet SSH TCP listener active at %s -> %s (Tailnet TCP ACL + OpenSSH public-key auth)", *sshAddr, *sshBackend)
+		go acceptTCPProxy(ctx, ln, *sshBackend)
 	}
 
 	for _, spec := range fSpecs {
@@ -287,108 +269,51 @@ func firstDomain(ds []string) string {
 	return ds[0]
 }
 
-func acceptSSH(ctx context.Context, ln net.Listener) {
-	go func() { <-ctx.Done(); _ = ln.Close() }()
+// acceptTCPProxy exposes a local TCP service only through the TSNet listener.
+// The listener is protected by the tailnet's TCP ACL; the backend (OpenSSH)
+// performs SSH key authentication, OS-user authorization, and session setup.
+func acceptTCPProxy(ctx context.Context, ln net.Listener, backend string) {
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
 	for {
-		c, err := ln.Accept()
+		client, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			log.Printf("SSH accept: %v", err)
+			log.Printf("SSH TCP accept: %v", err)
 			continue
 		}
-		go handleSSH(c)
+		go func(client net.Conn) {
+			defer client.Close()
+			go func() {
+				<-ctx.Done()
+				_ = client.Close()
+			}()
+			d := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+			upstream, err := d.DialContext(ctx, "tcp", backend)
+			if err != nil {
+				log.Printf("SSH backend dial %s from %s: %v", backend, client.RemoteAddr(), err)
+				return
+			}
+			defer upstream.Close()
+			bridgeTCP(client, upstream)
+		}(client)
 	}
 }
 
-func handleSSH(c net.Conn) {
-	s, ok := c.(*tailssh.Session)
-	if !ok {
-		_ = c.Close()
-		return
-	}
-	defer s.Close()
-	local, err := user.Current()
-	if err != nil {
-		log.Printf("SSH current user: %v", err)
-		return
-	}
-	if s.User() != local.Username {
-		fmt.Fprintf(s.Stderr(), "portable-ts: this runtime can only execute sessions as local user %q (requested %q)\n", local.Username, s.User())
-		_ = s.Exit(126)
-		return
-	}
-	if s.Subsystem() == "sftp" {
-		ss, err := sftp.NewServer(s)
-		if err != nil {
-			fmt.Fprintf(s.Stderr(), "SFTP init: %v\n", err)
-			_ = s.Exit(1)
-			return
-		}
-		err = ss.Serve()
-		if err != nil && !errors.Is(err, io.EOF) {
-			log.Printf("SFTP session: %v", err)
-		}
-		_ = ss.Close()
-		_ = s.Exit(0)
-		return
-	}
-	shell := os.Getenv("SHELL")
-	if shell == "" {
-		shell = "/bin/sh"
-	}
-	var cmd *exec.Cmd
-	if raw := s.RawCommand(); raw != "" {
-		cmd = exec.Command(shell, "-lc", raw)
-	} else {
-		cmd = exec.Command(shell, "-l")
-	}
-	cmd.Env = append(os.Environ(), s.Environ()...)
-	cmd.Env = append(cmd.Env, "USER="+local.Username, "LOGNAME="+local.Username, "HOME="+local.HomeDir)
-	if p, wins, hasPTY := s.Pty(); hasPTY {
-		cmd.Env = append(cmd.Env, "TERM="+p.Term)
-		ws := &pty.Winsize{Rows: uint16(max(1, p.Window.Height)), Cols: uint16(max(1, p.Window.Width)), X: uint16(max(0, p.Window.WidthPixels)), Y: uint16(max(0, p.Window.HeightPixels))}
-		f, err := pty.StartWithSize(cmd, ws)
-		if err != nil {
-			fmt.Fprintf(s.Stderr(), "PTY start: %v\n", err)
-			_ = s.Exit(1)
-			return
-		}
-		go func() {
-			for w := range wins {
-				_ = pty.Setsize(f, &pty.Winsize{Rows: uint16(max(1, w.Height)), Cols: uint16(max(1, w.Width)), X: uint16(max(0, w.WidthPixels)), Y: uint16(max(0, w.HeightPixels))})
-			}
-		}()
-		go func() { _, _ = io.Copy(f, s) }()
-		_, _ = io.Copy(s, f)
-		err = cmd.Wait()
-		_ = f.Close()
-	} else {
-		stdin, e1 := cmd.StdinPipe()
-		stdout, e2 := cmd.StdoutPipe()
-		cmd.Stderr = s.Stderr()
-		if e1 != nil || e2 != nil {
-			fmt.Fprintf(s.Stderr(), "pipe setup failed: %v %v\n", e1, e2)
-			_ = s.Exit(1)
-			return
-		}
-		if err = cmd.Start(); err == nil {
-			go func() { _, _ = io.Copy(stdin, s); _ = stdin.Close() }()
-			_, _ = io.Copy(s, stdout)
-			err = cmd.Wait()
-		}
-	}
-	code := 0
-	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			code = ee.ExitCode()
-		} else {
-			code = 1
-		}
-	}
-	_ = s.Exit(code)
+// bridgeTCP transparently relays a full-duplex TCP stream. SSH sessions end
+// when either peer closes its stream, at which point both connections close.
+func bridgeTCP(a, b net.Conn) {
+	done := make(chan struct{}, 2)
+	go func() { _, _ = io.Copy(b, a); done <- struct{}{} }()
+	go func() { _, _ = io.Copy(a, b); done <- struct{}{} }()
+	<-done
+	_ = a.Close()
+	_ = b.Close()
+	<-done
 }
 
 func requireLoopback(addr string) error {

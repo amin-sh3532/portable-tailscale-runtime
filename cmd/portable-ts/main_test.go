@@ -116,3 +116,40 @@ func TestSystemDialHTTPConnectProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBridgeTCPFullDuplex(t *testing.T) {
+	clientProxy, client := net.Pipe()
+	backendProxy, backend := net.Pipe()
+	defer client.Close()
+	defer backend.Close()
+	go bridgeTCP(clientProxy, backendProxy)
+	go func() {
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(backend, buf); err == nil {
+			_, _ = backend.Write(buf)
+		}
+	}()
+	if _, err := io.WriteString(client, "ping"); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(client, got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "ping" {
+		t.Fatalf("got %q, want ping", got)
+	}
+}
+
+func TestOpenSSHBackendMustBeLoopback(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:2222", "[::1]:2222", "localhost:2222"} {
+		if err := requireLoopback(addr); err != nil {
+			t.Errorf("expected %s to be accepted: %v", addr, err)
+		}
+	}
+	for _, addr := range []string{"0.0.0.0:2222", "192.0.2.1:2222", "example.com:2222"} {
+		if err := requireLoopback(addr); err == nil {
+			t.Errorf("expected %s to be rejected", addr)
+		}
+	}
+}
