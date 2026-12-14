@@ -56,7 +56,9 @@ func main() {
 	case "version", "--version", "-v":
 		fmt.Printf("portable-ts %s (Tailscale %s)\n", version, upstreamVersion)
 	case "doctor":
-		doctor()
+		if err := doctor(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
 	case "tags":
 		if err := showTags(); err != nil {
 			log.Fatal(err)
@@ -78,7 +80,7 @@ Embedded upstream Tailscale: %s
 Usage:
   portable-ts run [flags]       Start isolated userspace Tailscale daemon
   portable-ts <tailscale args>  Run any official Tailscale CLI command
-  portable-ts doctor
+  portable-ts doctor [--state-dir PATH] [--socket PATH]
   portable-ts version
 
 Runtime flags:
@@ -107,8 +109,12 @@ Node tags, ACLs and SSH policy are controlled by the tailnet control plane.
 This launcher does not assign or hardcode tag names or access rules.
 `, version, upstreamVersion)
 }
-func doctor() {
-	fmt.Printf("portable-ts %s\nEmbedded Tailscale: %s\nPlatform: %s/%s\nNetworking: userspace (no TUN, no host-route changes)\nState: %s\nSocket: %s\n", version, upstreamVersion, runtime.GOOS, runtime.GOARCH, defaultStateDir(), defaultSocketPath())
+func doctor(args []string) error {
+	stateDir, socket, err := parseDoctorArgs(args)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("portable-ts %s\nEmbedded Tailscale: %s\nPlatform: %s/%s\nNetworking: userspace (no TUN, no host-route changes)\nState: %s\nSocket: %s\n", version, upstreamVersion, runtime.GOOS, runtime.GOARCH, stateDir, socket)
 	for _, k := range []string{"TS_AUTHKEY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"} {
 		if os.Getenv(k) != "" {
 			fmt.Printf("%s: configured\n", k)
@@ -118,25 +124,24 @@ func doctor() {
 	}
 	printKernelUDPBufferLimits()
 
-	socket := defaultSocketPath()
 	if st, err := os.Stat(socket); err != nil || st.Mode()&os.ModeSocket == 0 {
 		fmt.Println("Daemon: not running (LocalAPI socket unavailable)")
-		return
+		return nil
 	}
-	p, err := extractBinaries(defaultStateDir())
+	p, err := extractBinaries(stateDir)
 	if err != nil {
 		fmt.Printf("Live diagnostics: unavailable (extract embedded CLI: %v)\n", err)
-		return
+		return nil
 	}
 	out, err := exec.Command(p.tailscale, "--socket="+socket, "status", "--json").Output()
 	if err != nil {
 		fmt.Printf("Daemon: LocalAPI query failed (%v)\n", err)
-		return
+		return nil
 	}
 	var st statusResponse
 	if err := json.Unmarshal(out, &st); err != nil {
 		fmt.Printf("Daemon: could not decode LocalAPI status (%v)\n", err)
-		return
+		return nil
 	}
 	fmt.Printf("Backend state: %s\n", st.BackendState)
 	if st.Self.HostName != "" {
@@ -179,7 +184,30 @@ func doctor() {
 			fmt.Printf("  - %s\n", warning)
 		}
 	}
+	return nil
 }
+
+func parseDoctorArgs(args []string) (stateDir, socket string, err error) {
+	stateDir = defaultStateDir()
+	socket = defaultSocketPath()
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.StringVar(&stateDir, "state-dir", stateDir, "Persistent state directory")
+	socketFlag := fs.String("socket", "", "Tailscale LocalAPI Unix socket")
+	if err = fs.Parse(args); err != nil {
+		return "", "", err
+	}
+	if fs.NArg() != 0 {
+		return "", "", fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if flagWasSet(fs, "socket") {
+		socket = *socketFlag
+	} else if flagWasSet(fs, "state-dir") && os.Getenv("PORTABLE_TS_SOCKET") == "" {
+		socket = filepath.Join(stateDir, "tailscaled.sock")
+	}
+	return stateDir, socket, nil
+}
+
 func printKernelUDPBufferLimits() {
 	for _, name := range []string{"rmem_default", "rmem_max", "wmem_default", "wmem_max"} {
 		path := filepath.Join("/proc/sys/net/core", name)

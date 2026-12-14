@@ -80,7 +80,7 @@ Tailscale SSH server mode is also supported by the upstream daemon. Network ACLs
 
 Restricted proot environments may deny the privileged SO_RCVBUFFORCE/SO_SNDBUFFORCE socket options. Upstream Tailscale then falls back to ordinary SO_RCVBUF/SO_SNDBUF, which the kernel caps at net.core.rmem_max/net.core.wmem_max and can reduce throughput. On the tested Altare environment, both max values are 212992 bytes and ss reports 425984-byte receive/send socket buffers after Linux buffer accounting. The doctor command reports the available rmem/wmem sysctl values; it does not try to change host sysctls. If the environment has no externally usable IPv6 route, the node remains IPv4-capable and can use DERP. Missing TUN/TPM devices and fake-router warnings are expected in this no-TUN userspace profile and do not alone indicate that the node failed to start.
 
-The doctor command queries live LocalAPI status when the daemon is running. It reports node identity, assigned tags, Tailscale IPs, TUN mode, SSH server mode, and control-plane health warnings. It does not expose authentication URLs or keys.
+The doctor command queries live LocalAPI status when the daemon is running. It reports node identity, assigned tags, Tailscale IPs, TUN mode, SSH server mode, and control-plane health warnings. It does not expose authentication URLs or keys. For a daemon using a non-default state directory or socket, pass the same paths with portable-ts doctor --state-dir PATH [--socket PATH]; if only --state-dir is supplied, the socket defaults to PATH/tailscaled.sock. PORTABLE_TS_STATE_DIR and PORTABLE_TS_SOCKET are also honored.
 
 ## Install as a service
 
