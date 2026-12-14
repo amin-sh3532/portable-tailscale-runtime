@@ -313,9 +313,13 @@ func run(args []string) error {
 	}
 	state := getBackendState(p.tailscale, c.socketPath)
 	if !initialized || state == "NeedsLogin" || state == "NeedsMachineAuth" {
-		if err := initialUp(p.tailscale, c); err != nil {
-			log.Printf("initial tailscale up: %v", err)
-			log.Printf("daemon remains running; use portable-ts up or approve the device in the admin console")
+		if err := initialUp(ctx, p.tailscale, c); err != nil {
+			if ctx.Err() != nil {
+				log.Printf("initial tailscale up canceled: %v", err)
+			} else {
+				log.Printf("initial tailscale up: %v", err)
+				log.Printf("daemon remains running; use portable-ts up or approve the device in the admin console")
+			}
 		}
 	} else {
 		if hostnameProvided {
@@ -325,7 +329,9 @@ func run(args []string) error {
 		}
 		log.Printf("existing node state detected (backend=%s); preserving preferences", state)
 	}
-	log.Printf("runtime ready; use portable-ts status and portable-ts ssh user@host")
+	if ctx.Err() == nil {
+		log.Printf("runtime ready; use portable-ts status and portable-ts ssh user@host")
+	}
 	select {
 	case err := <-done:
 		if err != nil {
@@ -447,7 +453,7 @@ func setHostname(cli, socket, hostname string) error {
 	return cmd.Run()
 }
 
-func initialUp(cli string, c runtimeConfig) error {
+func initialUp(ctx context.Context, cli string, c runtimeConfig) error {
 	args := []string{"--socket=" + c.socketPath, "up", "--hostname=" + c.hostname}
 	if c.loginServer != "" {
 		args = append(args, "--login-server="+c.loginServer)
@@ -476,12 +482,15 @@ func initialUp(cli string, c runtimeConfig) error {
 		defer os.Remove(keyPath)
 		args = append(args, "--auth-key=file:"+keyPath)
 	}
-	cmd := exec.Command(cli, args...)
+	cmd := exec.CommandContext(ctx, cli, args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin
 	cmd.Env = os.Environ()
 	if e := cmd.Run(); e != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("tailscale up: %w", e)
 	}
 	return nil
