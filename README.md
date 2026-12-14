@@ -62,6 +62,10 @@ Useful commands:
 
 To use a separate state directory or socket, set PORTABLE_TS_STATE_DIR and PORTABLE_TS_SOCKET in the environment.
 
+## Restricted single-user environments (proot/containers)
+
+Linux release binaries are built with upstream Tailscale's `ts_omit_unixsocketidentity` build tag. This disables LocalAPI peer-UID authorization, which otherwise assumes a privileged bootstrap step to configure an operator and can prevent an unprivileged proot process from configuring its own daemon. The runtime compensates by treating the LocalAPI socket as a same-user capability: the state directory is forced to mode `0700`, and upstream creates the LocalAPI socket with mode `0600`. Keep the state directory and socket inside a private per-user filesystem location. Any process running as the same OS user can control this isolated node; do not share that account with untrusted workloads. This does not grant host root, TUN, NET_ADMIN, or host-route access.
+
 ## Userspace-mode boundary
 
 This profile does not create a host Tailscale network interface. Ordinary host applications do not automatically route through the tailnet; use the bundled CLI, or explicitly enable the optional SOCKS5/HTTP proxy for applications that support it. Some kernel-mode features and host DNS integration are not available in this portable profile.

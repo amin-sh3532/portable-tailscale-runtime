@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -53,5 +54,22 @@ func TestStatusResponseReadsControlPlaneTags(t *testing.T) {
 	}
 	if len(status.Self.Tags) != 1 || status.Self.Tags[0] != "tag:sample" {
 		t.Fatalf("unexpected self tags: %#v", status.Self.Tags)
+	}
+}
+
+func TestEnsurePrivateDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Mode().Perm(); got != 0700 {
+		t.Fatalf("state directory mode = %04o, want 0700", got)
 	}
 }
