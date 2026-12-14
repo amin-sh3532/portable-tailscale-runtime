@@ -1,9 +1,8 @@
 [Unit]
-Description=Portable Tailscale Runtime
+Description=Portable Tailscale Runtime (embedded upstream client)
 Documentation=https://github.com/amin-sh3532/portable-tailscale-runtime
 Wants=network-online.target
-After=network-online.target portable-ts-sshd.service
-Requires=portable-ts-sshd.service
+After=network-online.target
 
 [Service]
 Type=simple
@@ -12,7 +11,10 @@ Group=portable-ts
 EnvironmentFile=-/etc/portable-ts/runtime.env
 StateDirectory=portable-ts
 StateDirectoryMode=0700
-ExecStart=/usr/local/bin/portable-ts run --hostname ${PORTABLE_TS_HOSTNAME} --state-dir /var/lib/portable-ts/state --ssh-addr :22 --ssh-backend 127.0.0.1:2222 --socks5=false $PORTABLE_TS_EXTRA_ARGS
+UMask=0077
+RuntimeDirectory=portable-ts
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/bin/portable-ts run --hostname ${PORTABLE_TS_HOSTNAME} --state-dir /var/lib/portable-ts --socket /run/portable-ts/tailscaled.sock
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30
@@ -21,7 +23,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/var/lib/portable-ts
+ReadWritePaths=/var/lib/portable-ts /run/portable-ts
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes

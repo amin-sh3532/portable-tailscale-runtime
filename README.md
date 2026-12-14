@@ -1,82 +1,79 @@
 # Portable Tailscale Runtime
 
-A single Go binary that embeds an official Tailscale userspace node for restricted Linux environments. The design avoids installing `tailscaled`, creating a system TUN device, changing host routes, or requiring root for the node itself.
+A self-contained Linux launcher embedding the official upstream Tailscale daemon and CLI in one executable. It runs in userspace networking mode, so it does not need a TUN device, does not modify host routes, and can keep its identity and state separate from other Tailscale installations on the same host.
 
-> **Status: early prototype.** The current build is a functional integration prototype, not yet a full replacement for the official Tailscale client. Network enrollment and end-to-end SSH/Funnel/Exit Node behavior still require testing in a disposable tailnet.
+## Architecture decision
 
-## Current implementation
+The runtime embeds the real upstream tailscaled and tailscale programs built from the pinned Tailscale source. It no longer reimplements Tailscale SSH with a TCP bridge. The public tsnet.Server.ListenSSH API enforces TCP ACLs but does not apply the tailnet SSH policy. The official daemon applies the control-plane SSH policy and is the correct implementation when Admin Console behavior must be authoritative.
 
-- Embedded `tailscale.com/tsnet` node (pinned by `go.mod` to the current upstream module version).
-- Persistent node state in a user-selected directory.
-- Auth-key enrollment or interactive login URL.
-- Userspace TCP/IP networking; no TUN device is created.
-- Tailnet TCP listener for SSH using `tsnet.Server.Listen`, bridged to a loopback-only OpenSSH backend.
-- Standard OpenSSH provides public-key authentication, Linux account mapping, interactive shell, remote commands, PTY, SFTP/SCP, and TCP forwarding.
-- System-wide installation under `/usr/local/bin` and a hardened, unprivileged systemd runtime unit.
-- Multiple Funnel listeners on one node/hostname: ports `443`, `8443`, and `10000`, each reverse-proxied to a configured HTTP(S) upstream.
-- Exit Node selection for this runtime's `tsnet.Server.Dial` traffic.
-- Built-in localhost SOCKS5 proxy and optional localhost HTTP forward proxy.
-- `doctor` and `version` commands.
+## Features
 
-## Important security and parity notes
+- One portable executable containing official tailscaled and tailscale CLI.
+- Official userspace networking: no TUN device and no host-route changes.
+- Independent node identity, state directory, and LocalAPI socket.
+- Interactive browser login or optional auth-key enrollment.
+- Full upstream CLI passthrough: status, ip, ssh, set, funnel, serve, exit-node, ping, netcheck, and other commands in the pinned release.
+- Tailscale SSH and SSH policy enforcement performed by the official daemon on the destination node.
+- Node tags are supplied by the control plane and visible through official status APIs. This project does not hardcode or assign tag names.
+- Optional localhost SOCKS5 and HTTP proxies, disabled by default to avoid port conflicts.
+- Separate service state and socket, so an existing Tailscale installation can remain logged out and untouched.
 
-1. SSH uses the Tailnet TCP ACL as the network access gate and OpenSSH public-key authentication as the OS account gate. It does not claim `tailscale ssh` identity-authentication or SSHPolicy parity.
-2. The OpenSSH backend is designed to bind only to `127.0.0.1:2222`; the TSNet listener is the only intended remote entry point. The installer disables password and root SSH login by default and allows one explicitly selected existing Linux user. That user may still have sudo privileges according to the host's own sudoers policy.
-3. Exit Node selection applies to this runtime's `tsnet` dials and its proxies, not arbitrary traffic from other host processes. A full-system Exit Node gateway needs host routing/TUN privileges and is intentionally outside the unprivileged mode.
-4. Funnel uses the official supported TCP ports `443`, `8443`, and `10000`. All configured listeners share the same node hostname and certificate domain. HTTPS must be enabled for the node in the tailnet admin console, and Funnel must be permitted by tailnet policy.
-5. The HTTP proxy binds only to loopback to avoid accidentally creating an unauthenticated public forward proxy. The built-in SOCKS5 listener also uses loopback and a generated credential.
-6. System-level TCP dials honor `HTTP_PROXY`/`HTTPS_PROXY` (HTTP CONNECT) and SOCKS5 proxy environment variables. UDP remains direct; in proxy-only networks the node depends on Tailscale falling back to DERP over proxied TCP. This path still needs end-to-end testing in restrictive sandboxes.
-7. Some restricted sandboxes prohibit process creation, PTYs, `/dev/ptmx`, or filesystem state writes. The node can still run there, but SSH shell/SFTP may not.
+## Security and policy model
+
+The tailnet control plane remains the source of truth for tags, ACLs/grants, SSH policy, device approval, and Funnel policy. The launcher contains no tag identifiers and no local ACL policy. Assign tags in the Tailscale Admin Console. The official daemon receives the resulting node metadata from the control plane.
+
+On a source node in userspace mode, use portable-ts ssh user@host; the official CLI creates the required userspace proxy connection. This command delegates the SSH protocol session to the host OpenSSH client, so the openssh-client package must be installed. Enabling the SSH server on this node is optional and is controlled through portable-ts set --ssh=true. It is not enabled by default.
+
+State and extracted executables are stored under the configured state directory, which should remain private (0700). The systemd service runs as the dedicated unprivileged portable-ts user. If SSH server mode is enabled on this node, its local user mapping is limited by the daemon's privileges and the SSH policy.
 
 ## Build
 
-Requires Go `1.27.4` or newer (Go toolchain auto-download is supported by Go 1.21+):
+Requires Go 1.27.4 or newer and network access to download the pinned upstream dependencies.
 
-```sh
-CGO_ENABLED=0 go build -trimpath -ldflags='-s -w -buildid=' -o portable-ts ./cmd/portable-ts
-```
+Run go test ./..., go vet ./..., then VERSION=0.2.0-rc.1 TAILSCALE_VERSION=v1.106.5 scripts/build-linux.sh.
 
-Cross-compile Linux targets:
+The build script compiles upstream tailscaled and tailscale for each target, embeds them into portable-ts, and emits:
+- dist/portable-ts-linux-amd64
+- dist/portable-ts-linux-arm64
+- dist/TAILSCALE-LICENSE
+- dist/THIRD_PARTY_NOTICES.md
+- dist/SHA256SUMS
 
-```sh
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w -buildid=' -o dist/portable-ts-linux-amd64 ./cmd/portable-ts
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags='-s -w -buildid=' -o dist/portable-ts-linux-arm64 ./cmd/portable-ts
-```
+The embedded binaries are generated build artifacts and are not committed to the repository.
 
 ## Usage
 
-```sh
-# First run: supply a Tailscale auth key or follow the interactive login URL.
-./portable-ts run --hostname portable-node --auth-key "$TS_AUTHKEY"
+First run: portable-ts run --hostname portable-altare
 
-# One hostname, multiple public ports.
-./portable-ts run \
-  --hostname portable-node \
-  --funnel 443=http://127.0.0.1:3000 \
-  --funnel 8443=http://127.0.0.1:8080 \
-  --funnel 10000=http://127.0.0.1:9000
+The daemon starts in userspace mode. If the node is not enrolled, the official CLI prints a login URL. Approve the device in the browser and, if enabled for the tailnet, approve the new device in the Admin Console. The runtime persists its identity and does not log out when stopped.
 
-# Optional Exit Node and HTTP proxy.
-./portable-ts run --exit-node NODE_STABLE_ID --http-proxy 127.0.0.1:8080
+Useful commands:
+- portable-ts status
+- portable-ts status --json
+- portable-ts tags (read self tags from the live control-plane status)
+- portable-ts ip
+- portable-ts ssh boxd@true-vale
+- portable-ts ping true-vale
+- portable-ts netcheck
+- portable-ts set --ssh=true
+- portable-ts funnel --help
+- portable-ts serve --help
+- portable-ts exit-node list
 
-# Expose the local OpenSSH backend through the Tailnet listener.
-./portable-ts run --ssh-addr :22 --ssh-backend 127.0.0.1:2222
+To use a separate state directory or socket, set PORTABLE_TS_STATE_DIR and PORTABLE_TS_SOCKET in the environment.
 
-# Install the isolated OpenSSH backend (requires root; does not start it).
-sudo ./scripts/install-openssh-backend.sh boxd
+## Userspace-mode boundary
 
-# Install the runtime binary into PATH and its systemd unit (does not start it).
-sudo ./scripts/install-runtime.sh dist/portable-ts-linux-amd64 portable-true-vale
+This profile does not create a host Tailscale network interface. Ordinary host applications do not automatically route through the tailnet; use the bundled CLI, or explicitly enable the optional SOCKS5/HTTP proxy for applications that support it. Some kernel-mode features and host DNS integration are not available in this portable profile.
 
-```
+## Install as a service
 
-The runtime installer places `portable-ts` in `/usr/local/bin` and creates an unprivileged `portable-ts.service`; neither installer starts or enables services. Review `/etc/portable-ts/runtime.env`, then explicitly enable the services when ready. The default SSH listener is `:22` on the Tailscale userspace network and uses the OpenSSH backend at `127.0.0.1:2222`. Install and configure that backend separately with the supplied script; the script does not start or enable its systemd service and does not modify the host's existing `ssh.service` or masked `ssh.socket`. The Tailnet policy must permit TCP port 22 to the TSNet node. Once the node is enrolled and both services are active, use ordinary clients: `ssh boxd@<runtime-magicdns-name>`, `sftp boxd@<runtime-magicdns-name>`, or `scp file boxd@<runtime-magicdns-name>:/path/`. Set `--ssh-addr ''` to disable SSH. The OpenSSH backend is reachable only through the TSNet TCP listener, not from the host's public interfaces. The SOCKS5 proxy is enabled by default and prints a generated local credential at startup; use `--socks5=false` to disable it.
+Run sudo scripts/install-runtime.sh dist/portable-ts-linux-amd64 portable-altare. The installer creates the service but does not start or enable it. Review /etc/portable-ts/runtime.env first, then enable portable-ts.service.
+
+The service uses a separate LocalAPI socket and state file; it does not connect to or alter another tailscaled instance.
 
 ## Development
 
-```sh
-go test ./...
-go vet ./...
-```
+Run go test ./... and go vet ./....
 
-The first build is intentionally large because Tailscale's userspace networking stack includes gVisor. Subsequent builds use the Go build cache.
+The portable wrapper is intentionally small. Networking, SSH protocol, ACL enforcement, Funnel, Serve, and the other supported Tailscale features remain upstream implementations rather than reimplementations in this repository.
