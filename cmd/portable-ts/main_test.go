@@ -9,6 +9,7 @@ import (
 	"flag"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -24,13 +25,18 @@ func TestFormatVersionLineIncludesBuildProfile(t *testing.T) {
 	}
 }
 
-func TestDaemonCommandUsesParentDeathSignal(t *testing.T) {
-	cmd := newDaemonCommand("/bin/true")
-	if cmd.SysProcAttr == nil {
-		t.Fatal("SysProcAttr is nil")
+func TestChildCommandsUseParentDeathSignal(t *testing.T) {
+	commands := []*exec.Cmd{
+		newChildCommand("/bin/true"),
+		newChildCommandContext(context.Background(), "/bin/true"),
 	}
-	if got, want := cmd.SysProcAttr.Pdeathsig, syscall.SIGTERM; got != want {
-		t.Fatalf("Pdeathsig = %v, want %v", got, want)
+	for i, cmd := range commands {
+		if cmd.SysProcAttr == nil {
+			t.Fatalf("command %d: SysProcAttr is nil", i)
+		}
+		if got, want := cmd.SysProcAttr.Pdeathsig, syscall.SIGTERM; got != want {
+			t.Fatalf("command %d: Pdeathsig = %v, want %v", i, got, want)
+		}
 	}
 }
 

@@ -139,7 +139,7 @@ func doctor(args []string) error {
 		fmt.Printf("Live diagnostics: unavailable (extract embedded CLI: %v)\n", err)
 		return nil
 	}
-	out, err := exec.Command(p.tailscale, "--socket="+socket, "status", "--json").Output()
+	out, err := newChildCommand(p.tailscale, "--socket="+socket, "status", "--json").Output()
 	if err != nil {
 		fmt.Printf("Daemon: LocalAPI query failed (%v)\n", err)
 		return nil
@@ -172,7 +172,7 @@ func doctor(args []string) error {
 	} else {
 		fmt.Println("TUN: disabled (expected in userspace mode)")
 	}
-	if prefs, err := exec.Command(p.tailscale, "--socket="+socket, "debug", "prefs").Output(); err == nil {
+	if prefs, err := newChildCommand(p.tailscale, "--socket="+socket, "debug", "prefs").Output(); err == nil {
 		var pref struct{ RunSSH bool }
 		if json.Unmarshal(prefs, &pref) == nil {
 			if pref.RunSSH {
@@ -297,7 +297,7 @@ func run(args []string) error {
 		da = append(da, "--no-logs-no-support")
 	}
 	log.Printf("starting official Tailscale %s in userspace mode; state=%s socket=%s hostname=%s", upstreamVersion, c.stateDir, c.socketPath, c.hostname)
-	d := newDaemonCommand(p.tailscaled, da...)
+	d := newChildCommand(p.tailscaled, da...)
 	d.Env = setEnv(os.Environ(), "STATE_DIRECTORY", c.stateDir)
 	d.Stdout = os.Stdout
 	d.Stderr = os.Stderr
@@ -412,10 +412,17 @@ func installEmbedded(path string, data []byte) error {
 	}
 	return os.WriteFile(path+".sha256", []byte(expected+"\n"), 0600)
 }
-func newDaemonCommand(path string, args ...string) *exec.Cmd {
-	d := exec.Command(path, args...)
-	d.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
-	return d
+func withParentDeathSignal(cmd *exec.Cmd) *exec.Cmd {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	return cmd
+}
+
+func newChildCommand(path string, args ...string) *exec.Cmd {
+	return withParentDeathSignal(exec.Command(path, args...))
+}
+
+func newChildCommandContext(ctx context.Context, path string, args ...string) *exec.Cmd {
+	return withParentDeathSignal(exec.CommandContext(ctx, path, args...))
 }
 
 func waitForSocket(ctx context.Context, s string, done <-chan error, timeout time.Duration) error {
@@ -442,7 +449,7 @@ func waitForSocket(ctx context.Context, s string, done <-chan error, timeout tim
 	}
 }
 func getBackendState(cli, socket string) string {
-	out, _ := exec.Command(cli, "--socket="+socket, "status", "--json").CombinedOutput()
+	out, _ := newChildCommand(cli, "--socket="+socket, "status", "--json").CombinedOutput()
 	var s statusResponse
 	_ = json.Unmarshal(out, &s)
 	return s.BackendState
@@ -459,7 +466,7 @@ func flagWasSet(fs *flag.FlagSet, name string) bool {
 }
 
 func setHostname(cli, socket, hostname string) error {
-	cmd := exec.Command(cli, "--socket="+socket, "set", "--hostname="+hostname)
+	cmd := newChildCommand(cli, "--socket="+socket, "set", "--hostname="+hostname)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
@@ -494,7 +501,7 @@ func initialUp(ctx context.Context, cli string, c runtimeConfig) error {
 		defer os.Remove(keyPath)
 		args = append(args, "--auth-key=file:"+keyPath)
 	}
-	cmd := exec.CommandContext(ctx, cli, args...)
+	cmd := newChildCommandContext(ctx, cli, args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin
@@ -514,7 +521,7 @@ func showTags() error {
 	if err != nil {
 		return err
 	}
-	out, err := exec.Command(p.tailscale, "--socket="+defaultSocketPath(), "status", "--json").Output()
+	out, err := newChildCommand(p.tailscale, "--socket="+defaultSocketPath(), "status", "--json").Output()
 	if err != nil {
 		return fmt.Errorf("read Tailscale status: %w", err)
 	}
@@ -544,7 +551,7 @@ func runCLI(args []string) error {
 		return e
 	}
 	cmdArgs := append([]string{"--socket=" + defaultSocketPath()}, args...)
-	cmd := exec.Command(p.tailscale, cmdArgs...)
+	cmd := newChildCommand(p.tailscale, cmdArgs...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

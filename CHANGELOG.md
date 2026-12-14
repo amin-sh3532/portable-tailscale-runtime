@@ -8,7 +8,7 @@ All notable changes to Portable Tailscale Runtime are documented here.
 
 - Peer-credential Linux artifacts alongside the existing single-user compatibility profile, for per-UID LocalAPI authorization and optional operator users.
 - Build profile reporting in the version and doctor commands.
-- Linux parent-death signaling for the embedded daemon, preventing an orphan tailscaled process if the portable-ts supervisor is killed unexpectedly.
+- Linux parent-death signaling for spawned daemon and CLI subprocesses, preventing orphan processes if the portable-ts supervisor is killed unexpectedly.
 
 ### Changed
 
