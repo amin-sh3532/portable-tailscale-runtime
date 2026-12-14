@@ -81,7 +81,7 @@ Every feature must be validated in both directions and across the portable runti
 
 - SSH command execution succeeded portable -> portable in both directions between `altare-2` and `true-vale-rc3`.
 - `true-vale-rc3` advertised itself as an exit node and `altare-3` discovered it. Exit-node consumption showed an online `ExitNodeStatus`.
-- Actual egress through `true-vale-rc3` succeeded when the client resolved DNS locally; remote DNS through that exit node failed because its userspace DNS proxy had no upstream resolvers. Tracked in GitHub issue #17.
+- Actual egress through `true-vale-rc3` succeeded. An initial SOCKS5 remote-DNS request failed with `SERVFAIL`/no-upstream-resolver diagnostics, but a controlled retest with `CorpDNS=true` returned HTTP 200 for `api.ipify.org`, `www.iana.org`, `one.one.one.one`, and `www.cloudflare.com`, all through the exit node. Issue #17 was closed as not reproducible; retain separate remote-DNS validation because resolver propagation can be transient.
 - The reverse exit-node path (`true-vale-rc3` consuming `altare-2`) succeeded with SOCKS5 remote DNS and returned Altare's public IP.
 - The versioned `v0.2.0-rc.3` build was produced for Linux/amd64 and Linux/arm64; SHA256 checks passed for all artifacts. The amd64 binary ran on true-vale; the arm64 binary was verified as AArch64 but was not executed on this amd64 host.
 - Uncached `go test ./...`, `go vet ./...`, and both commands with `-tags ts_omit_unixsocketidentity` passed. The versioned binary reported `portable-ts v0.2.0-rc.3 (Tailscale 1.106.5)`; embedded CLI reported `1.106.5`, and live Hostinfo contained `IPNVersion: 1.106.5` without `ERR-BuildInfo`.
