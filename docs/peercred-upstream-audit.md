@@ -104,3 +104,59 @@ Socket filesystem permissions still limit who can open the socket, but they do *
 - Botkeep's Sigillo access is now authenticated and the test-key secret is present. Its existing Tailscale daemon's LocalAPI socket currently refuses connections; no production process or state was modified. A separate botkeep physical runtime test remains pending.
 
 No production Tailscale service, host DNS configuration, ACL, or persistent node state was changed by these tests.
+
+## Addendum: physical rootless and DNS validation (2026-12-14)
+
+### True-vale peercred runtime, launched through Sigillo
+
+The existing isolated test node `pt-e2e-tv-20261214` was restarted with its existing state through Sigillo, then dropped to the `portable-ts` account. The wrapper and embedded `tailscaled` both ran as kernel UID 999/GID 988.
+
+- The embedded daemon SHA-256 remained identical to the official peercred binary above.
+- `TS_AUTHKEY`, `TS_TEST_TOKEN`, and `GITHUB_API_TOKEN` were absent from both wrapper and daemon environments. The temporary bootstrap auth-key file was absent after startup. `PORTABLE_TS_OPERATOR=nobody` was retained by the wrapper configuration and not passed to `tailscaled`.
+- `tailscale get operator` returned `nobody` after restart.
+- UID 65534 (`nobody`) with supplementary GID 988 successfully changed `accept-dns`; UID 65533 with the same supplementary GID was rejected with `checkprefs access denied`.
+- The operator was rejected when attempting filesystem Serve: `401 Unauthorized: must be root to serve a path or Unix socket`. Serve remained unconfigured, and `accept-dns=true` was restored.
+- Outbound Tailscale SSH from this UID-999 node to `root@pt-e2e-altare-20261214` succeeded.
+- Inbound SSH from Altare to `root@pt-e2e-tv-20261214` returned `can't switch user`, as expected for a daemon that cannot elevate to UID 0. A same-UID target remains unverified because current tailnet SSH policy rejects that username before local identity-switch handling.
+
+### Altare single-user PRoot profile
+
+The isolated Altare daemon uses the official single-user binary hash `59631b85b0d1481dbe9eb5eba011209c28eebfb5faa00444a61f0a3204a67718`. It runs as PRoot's simulated root, but the kernel reports UID 988; this is not host UID 0. Its LocalAPI socket is mode 0600 and `tailscale get operator` is empty, confirming peercred-only operator configuration is not active in this profile. Inbound SSH to `root@` works within the PRoot environment; this must not be described as unrestricted host-root access.
+
+### Exit-node DNS root cause and test-only workaround
+
+The previous Altare proxy-DNS failure was traced to the true-vale exit node's PeerAPI DNS proxy:
+
+- The true-vale test node's netmap DNS config has no global `DNS.Resolvers` or `FallbackResolvers`; it only has tailnet split-DNS routes.
+- The true-vale host `/etc/resolv.conf` points to Tailscale's own `100.100.100.100` service IP.
+- Upstream Tailscale 1.106.5 `HandlePeerDNSQuery` avoids forwarding back to `100.100.100.100` to prevent recursion and then relies on the node's configured default resolvers. With no default resolver configured, the PeerAPI DNS endpoint returned `RCodeServerFailure` for public names.
+- The isolated true-vale exit-node process was restarted inside a private mount namespace with `/etc/resolv.conf` set to `1.1.1.1` and `1.0.0.1`. The host's real resolver file was not changed. The PeerAPI DNS endpoint then returned public A records.
+- With that test-only upstream, Altare's SOCKS5 remote-DNS and HTTP-proxy hostname requests passed for `api.ipify.org`, `example.com`, and `www.cloudflare.com` (all HTTP 200); egress was true vale (`67.213.121.191`). This also passed with the true-vale daemon running as UID 999/GID 988.
+
+A persistent production fix requires a reachable upstream resolver for the true-vale exit node (for example, tailnet DNS nameservers or a dedicated local resolver). No shared DNS settings were changed; approval is still required. Tracked in issue #48.
+
+### Altare inotify quota remains separate
+
+- PRoot reports UID 0, but `/proc/self/status` reports kernel UID 988. Attempts to switch to other real UIDs fail with `Operation not permitted`.
+- `fs.inotify.max_user_instances=128`; the container view showed 35 processes and one visible inotify FD. Direct `inotify_init1` probes intermittently returned `EMFILE` (errno 24), while other periods allowed sequential probes to succeed.
+- Hidden host processes sharing kernel UID 988 may consume instances outside the container's visible PID namespace, but this remains a hypothesis, not a proven attribution.
+- Altare proxy DNS passed while `inotify_init1` still returned `EMFILE` once the exit node had a working upstream resolver. The inotify condition is therefore not the cause of issue #48. No host sysctls or file limits were changed. Tracked in issue #45.
+
+### Idle resource sample
+
+One 15-second idle sample at diagnostic verbosity `--verbose=2`, covering wrapper plus `tailscaled` only:
+
+| Profile | Kernel UID:GID | Combined PSS | CPU tick delta | I/O delta |
+|---|---:|---:|---:|---:|
+| true vale peercred | 999:988 | 105,256 KiB | 2 | 1,815 bytes |
+| Altare PRoot single-user | 988:988 | 108,234 KiB | 2 | 4,087 bytes |
+
+These are one-off measurements, not a benchmark. Repeat at production verbosity 0 before setting a stable Ghost Profile resource budget.
+
+### Remaining physical blocker and release state
+
+- Botkeep's RDC device is still offline (last seen more than one hour ago); Tailscale ping to `100.121.133.53` timed out. No process, state, or ACL changes were made there. Physical Botkeep validation remains pending.
+- CI for commit `fc561ccc47dd7ab7bdd6384bb5c5feb07171e3df` passed all 8 workflow stages (tests, vet, AMD64/ARM64 builds, CLI smoke, and artifacts). PR #42 remains Draft; no merge or release was performed.
+- The REA inventory remains 31/31 extraction passes. The Go 1.27.4 Ghidra pseudocode caveat above still applies; semantic conclusions rely on assembly/call-graph evidence plus the matching upstream source, not pseudocode alone.
+
+No production Tailscale service, host resolver file, ACL, sysctl, route, or persistent production state was changed by these tests.
