@@ -26,6 +26,11 @@ var version = "dev"
 var upstreamVersion = "1.106.5"
 var buildProfile = "unbundled"
 
+const (
+	runtimeBootstrapEnv     = "PORTABLE_TS_BOOTSTRAPPED"
+	runtimeBootstrapFileEnv = "PORTABLE_TS_BOOTSTRAP_FILE"
+)
+
 type runtimeConfig struct {
 	hostname, stateDir, socketPath, authKey, loginServer, socks5Server, httpProxy string
 	operatorUser                                                                  string
@@ -251,12 +256,21 @@ func printKernelUDPBufferLimits() {
 }
 
 func run(args []string) error {
-	c := runtimeConfig{
-		authKey:         os.Getenv("TS_AUTHKEY"),
-		operatorUser:    os.Getenv("PORTABLE_TS_OPERATOR"),
-		operatorUserSet: os.Getenv("PORTABLE_TS_OPERATOR") != "",
+	if !runEnvironmentIsBootstrapped(os.Environ()) {
+		return reexecRunWithSanitizedEnv()
 	}
-	_ = os.Unsetenv("TS_AUTHKEY")
+	authKey, err := readBootstrapAuthKey()
+	if err != nil {
+		return err
+	}
+	operatorUser := os.Getenv("PORTABLE_TS_OPERATOR")
+	c := runtimeConfig{
+		authKey:         authKey,
+		operatorUser:    operatorUser,
+		operatorUserSet: operatorUser != "",
+	}
+	_ = os.Unsetenv(runtimeBootstrapEnv)
+	_ = os.Unsetenv("PORTABLE_TS_OPERATOR")
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.StringVar(&c.hostname, "hostname", "", "Initial Tailscale hostname")
@@ -283,6 +297,8 @@ func run(args []string) error {
 	if c.socketPath == "" {
 		c.socketPath = filepath.Join(c.stateDir, "tailscaled.sock")
 	}
+	_ = os.Unsetenv("PORTABLE_TS_STATE_DIR")
+	_ = os.Unsetenv("PORTABLE_TS_SOCKET")
 	if err := ensurePrivateDir(c.stateDir); err != nil {
 		return fmt.Errorf("prepare private state directory: %w", err)
 	}
@@ -306,8 +322,9 @@ func run(args []string) error {
 		da = append(da, "--no-logs-no-support")
 	}
 	log.Printf("starting official Tailscale %s in userspace mode; state=%s socket=%s hostname=%s", upstreamVersion, c.stateDir, c.socketPath, c.hostname)
+	scrubRuntimeEnvironment()
 	d := newChildCommand(p.tailscaled, da...)
-	d.Env = setEnv(os.Environ(), "STATE_DIRECTORY", c.stateDir)
+	d.Env = setEnv(daemonChildEnv(os.Environ()), "STATE_DIRECTORY", c.stateDir)
 	d.Stdout = os.Stdout
 	d.Stderr = os.Stderr
 	d.Stdin = os.Stdin
@@ -328,15 +345,18 @@ func run(args []string) error {
 	}
 	state := getBackendState(p.tailscale, c.socketPath)
 	if !initialized || state == "NeedsLogin" || state == "NeedsMachineAuth" {
-		if err := initialUp(ctx, p.tailscale, c); err != nil {
+		upErr := initialUp(ctx, p.tailscale, c)
+		c.authKey = "" // Drop the in-memory reference as soon as the one-shot login attempt completes.
+		if upErr != nil {
 			if ctx.Err() != nil {
-				log.Printf("initial tailscale up canceled: %v", err)
+				log.Printf("initial tailscale up canceled: %v", upErr)
 			} else {
-				log.Printf("initial tailscale up: %v", err)
+				log.Printf("initial tailscale up: %v", upErr)
 				log.Printf("daemon remains running; use portable-ts up or approve the device in the admin console")
 			}
 		}
 	} else {
+		c.authKey = "" // Existing state does not need the supplied one-shot key.
 		if hostnameProvided {
 			if err := setHostname(p.tailscale, c.socketPath, c.hostname); err != nil {
 				return fmt.Errorf("apply configured hostname: %w", err)
@@ -428,8 +448,225 @@ func installEmbedded(path string, data []byte) error {
 	}
 	return os.WriteFile(path+".sha256", []byte(expected+"\n"), 0600)
 }
+
+func envValue(env []string, name string) (string, bool) {
+	prefix := name + "="
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			return strings.TrimPrefix(entry, prefix), true
+		}
+	}
+	return "", false
+}
+
+func writeBootstrapAuthKeyFile(authKey string) (string, error) {
+	tmpDir, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return "", fmt.Errorf("resolve temporary directory for bootstrap auth key: %w", err)
+	}
+	f, err := os.CreateTemp(tmpDir, ".portable-ts-bootstrap-authkey-*")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if _, err := io.WriteString(f, authKey); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
+
+// buildRunBootstrapEnv creates the clean environment used by the re-exec. The
+// auth key is moved to a mode-0600 file; it is never copied into the new env.
+func buildRunBootstrapEnv(env []string) ([]string, string, error) {
+	filtered := daemonChildEnv(env)
+	for _, name := range []string{"PORTABLE_TS_OPERATOR", "PORTABLE_TS_STATE_DIR", "PORTABLE_TS_SOCKET"} {
+		if value, ok := envValue(env, name); ok {
+			filtered = setEnv(filtered, name, value)
+		}
+	}
+	var authKeyPath string
+	if authKey, _ := envValue(env, "TS_AUTHKEY"); authKey != "" {
+		path, err := writeBootstrapAuthKeyFile(authKey)
+		if err != nil {
+			return nil, "", fmt.Errorf("prepare one-shot auth key for sanitized re-exec: %w", err)
+		}
+		authKeyPath = path
+		filtered = setEnv(filtered, runtimeBootstrapFileEnv, path)
+	}
+	filtered = setEnv(filtered, runtimeBootstrapEnv, "1")
+	return filtered, authKeyPath, nil
+}
+
+func runEnvironmentIsBootstrapped(env []string) bool {
+	marker, ok := envValue(env, runtimeBootstrapEnv)
+	if !ok || marker != "1" {
+		return false
+	}
+	for _, entry := range env {
+		name, _, ok := strings.Cut(entry, "=")
+		if !ok || name == "" {
+			return false
+		}
+		if runtimeEnvNameAllowed(name, false) {
+			continue
+		}
+		switch name {
+		case runtimeBootstrapEnv, runtimeBootstrapFileEnv,
+			"PORTABLE_TS_OPERATOR", "PORTABLE_TS_STATE_DIR", "PORTABLE_TS_SOCKET":
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func readBootstrapAuthKey() (string, error) {
+	path := os.Getenv(runtimeBootstrapFileEnv)
+	if path == "" {
+		return "", nil
+	}
+	_ = os.Unsetenv(runtimeBootstrapFileEnv)
+	tmpDir, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return "", fmt.Errorf("resolve temporary directory for bootstrap auth key: %w", err)
+	}
+	if !filepath.IsAbs(path) || filepath.Dir(path) != tmpDir || !strings.HasPrefix(filepath.Base(path), ".portable-ts-bootstrap-authkey-") {
+		return "", errors.New("invalid bootstrap auth-key file path")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("stat bootstrap auth-key file: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 16*1024 {
+		return "", errors.New("bootstrap auth-key file has unexpected type, permissions, or size")
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Uid != uint32(os.Getuid()) {
+		return "", errors.New("bootstrap auth-key file is not owned by the runtime user")
+	}
+	data, readErr := os.ReadFile(path)
+	removeErr := os.Remove(path)
+	if readErr != nil {
+		return "", fmt.Errorf("read one-shot auth key after sanitized re-exec: %w", readErr)
+	}
+	if removeErr != nil && !os.IsNotExist(removeErr) {
+		return "", fmt.Errorf("remove bootstrap auth-key file: %w", removeErr)
+	}
+	return string(data), nil
+}
+
+func reexecRunWithSanitizedEnv() error {
+	env, authKeyPath, err := buildRunBootstrapEnv(os.Environ())
+	if err != nil {
+		return err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		if authKeyPath != "" {
+			_ = os.Remove(authKeyPath)
+		}
+		return fmt.Errorf("locate portable-ts executable for sanitized re-exec: %w", err)
+	}
+	argv := append([]string(nil), os.Args...)
+	if len(argv) != 0 {
+		argv[0] = exe
+	}
+	if err := syscall.Exec(exe, argv, env); err != nil {
+		if authKeyPath != "" {
+			_ = os.Remove(authKeyPath)
+		}
+		return fmt.Errorf("re-exec portable-ts with sanitized environment: %w", err)
+	}
+	return nil
+}
+
+// sensitiveEnvName reports environment names that commonly carry credentials.
+func sensitiveEnvName(name string) bool {
+	compact := strings.NewReplacer("_", "", "-", "").Replace(strings.ToUpper(name))
+	for _, marker := range []string{
+		"TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "BEARER",
+		"APIKEY", "ACCESSKEY", "AUTHKEY", "PRIVATEKEY", "SIGNINGKEY", "ENCRYPTIONKEY",
+	} {
+		if strings.Contains(compact, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// runtimeEnvNameAllowed is an allowlist: children receive only runtime-relevant
+// environment variables. SSH-agent/UI variables are limited to CLI children;
+// tailscaled itself never receives an SSH agent socket.
+func runtimeEnvNameAllowed(name string, allowSSH bool) bool {
+	if sensitiveEnvName(name) {
+		return false
+	}
+	switch name {
+	case "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TMPDIR", "TMP", "TEMP",
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+		"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
+		"GODEBUG", "GOMAXPROCS", "GOMEMLIMIT", "GOGC",
+		"TS_LOGS_DIR", "TERM", "NO_COLOR",
+		"XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME":
+		return true
+	case "SSH_AUTH_SOCK", "SSH_ASKPASS", "DISPLAY", "PAGER", "LESS":
+		return allowSSH
+	}
+	return strings.HasPrefix(name, "LC_") || strings.HasPrefix(name, "TS_DEBUG_")
+}
+
+func filteredRuntimeEnv(env []string, allowSSH bool) []string {
+	filtered := make([]string, 0, len(env))
+	for _, entry := range env {
+		name, _, ok := strings.Cut(entry, "=")
+		if ok && runtimeEnvNameAllowed(name, allowSSH) {
+			filtered = append(filtered, entry)
+		}
+	}
+	return filtered
+}
+
+func daemonChildEnv(env []string) []string { return filteredRuntimeEnv(env, false) }
+func cliChildEnv(env []string) []string    { return filteredRuntimeEnv(env, true) }
+
+// scrubSensitiveEnvironment removes credential-like variables and wrapper-only
+// configuration from this process before it starts a child.
+func scrubSensitiveEnvironment() {
+	for _, entry := range os.Environ() {
+		name, _, ok := strings.Cut(entry, "=")
+		if ok && (sensitiveEnvName(name) || name == "PORTABLE_TS_OPERATOR") {
+			_ = os.Unsetenv(name)
+		}
+	}
+}
+
+// scrubRuntimeEnvironment leaves only the documented daemon runtime allowlist
+// in the long-running supervisor process.
+func scrubRuntimeEnvironment() {
+	for _, entry := range os.Environ() {
+		name, _, ok := strings.Cut(entry, "=")
+		if ok && !runtimeEnvNameAllowed(name, false) {
+			_ = os.Unsetenv(name)
+		}
+	}
+}
+
 func withParentDeathSignal(cmd *exec.Cmd) *exec.Cmd {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	scrubSensitiveEnvironment()
+	cmd.Env = cliChildEnv(os.Environ())
 	return cmd
 }
 
@@ -558,7 +795,6 @@ func initialUp(ctx context.Context, cli string, c runtimeConfig) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin
-	cmd.Env = os.Environ()
 	if e := cmd.Run(); e != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -608,7 +844,6 @@ func runCLI(args []string) error {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.Env = os.Environ()
 	return cmd.Run()
 }
 

@@ -40,6 +40,170 @@ func TestChildCommandsUseParentDeathSignal(t *testing.T) {
 	}
 }
 
+func TestRunEnvironmentIsBootstrappedRequiresCleanEnvironment(t *testing.T) {
+	safe := []string{
+		"PATH=/usr/bin", "HOME=/tmp/home", "PORTABLE_TS_OPERATOR=nobody",
+		"PORTABLE_TS_BOOTSTRAPPED=1", "PORTABLE_TS_STATE_DIR=/tmp/state",
+	}
+	if !runEnvironmentIsBootstrapped(safe) {
+		t.Fatal("expected clean bootstrap environment to pass")
+	}
+	for _, extra := range []string{"TS_TEST_TOKEN=redacted", "GITHUB_API_TOKEN=redacted", "CLOUDFLARE_ACCOUNT_ID=account-id", "SSH_AUTH_SOCK=/tmp/agent.sock"} {
+		if runEnvironmentIsBootstrapped(append(append([]string(nil), safe...), extra)) {
+			t.Errorf("environment with %q should require re-exec", extra)
+		}
+	}
+}
+
+func TestBuildRunBootstrapEnvMovesAuthKeyOutOfEnvironment(t *testing.T) {
+	input := []string{
+		"PATH=/usr/bin", "HOME=/tmp/home", "HTTP_PROXY=http://127.0.0.1:8080",
+		"PORTABLE_TS_OPERATOR=nobody", "PORTABLE_TS_STATE_DIR=/tmp/state", "PORTABLE_TS_SOCKET=/tmp/run.sock",
+		"TS_AUTHKEY=tskey-auth-bootstrap-test", "TS_TEST_TOKEN=redacted", "GITHUB_API_TOKEN=redacted",
+		"CLOUDFLARE_ACCOUNT_ID=account-id", "SSH_AUTH_SOCK=/tmp/agent.sock",
+	}
+	got, keyPath, err := buildRunBootstrapEnv(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keyPath == "" {
+		t.Fatal("bootstrap auth-key file was not created")
+	}
+	defer os.Remove(keyPath)
+	info, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0600 {
+		t.Fatalf("bootstrap auth-key mode = %04o, want 0600", got)
+	}
+	key, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(key) != "tskey-auth-bootstrap-test" {
+		t.Fatal("bootstrap auth-key file content mismatch")
+	}
+	joined := strings.Join(got, "\n")
+	for _, want := range []string{
+		"PATH=/usr/bin", "HOME=/tmp/home", "HTTP_PROXY=http://127.0.0.1:8080",
+		"PORTABLE_TS_OPERATOR=nobody", "PORTABLE_TS_STATE_DIR=/tmp/state", "PORTABLE_TS_SOCKET=/tmp/run.sock",
+		"PORTABLE_TS_BOOTSTRAPPED=1", "PORTABLE_TS_BOOTSTRAP_FILE=" + keyPath,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("bootstrap env omitted %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"TS_AUTHKEY=", "TS_TEST_TOKEN=", "GITHUB_API_TOKEN=", "CLOUDFLARE_ACCOUNT_ID=", "SSH_AUTH_SOCK=",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("bootstrap env retained %q", forbidden)
+		}
+	}
+}
+
+func TestReadBootstrapAuthKeyRemovesFileAndEnvPath(t *testing.T) {
+	path, err := writeBootstrapAuthKeyFile("tskey-auth-read-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(runtimeBootstrapFileEnv, path)
+	got, err := readBootstrapAuthKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "tskey-auth-read-test" {
+		t.Fatalf("readBootstrapAuthKey() = %q", got)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("bootstrap auth-key file remains (stat err=%v)", err)
+	}
+	if _, ok := os.LookupEnv(runtimeBootstrapFileEnv); ok {
+		t.Fatal("bootstrap auth-key file path remains in environment")
+	}
+}
+
+func TestSensitiveEnvName(t *testing.T) {
+	for _, name := range []string{
+		"TS_AUTHKEY", "TS_TEST_TOKEN", "TS_DEBUG_TOKEN", "GITHUB_API_TOKEN", "CLOUDFLARE_API_TOKEN",
+		"DAYTONA_API_KEY", "IROH_SERVICES_API_SECRET", "telegram_bot_token",
+		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "SLACK_BOT_TOKEN",
+	} {
+		if !sensitiveEnvName(name) {
+			t.Errorf("sensitiveEnvName(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"PATH", "HOME", "HTTP_PROXY", "TS_DEBUG_PREFER_IPV6_USERDIAL", "CLOUDFLARE_ACCOUNT_ID"} {
+		if sensitiveEnvName(name) {
+			t.Errorf("sensitiveEnvName(%q) = true, want false", name)
+		}
+	}
+}
+
+func TestDaemonChildEnvIsMinimal(t *testing.T) {
+	input := []string{
+		"PATH=/usr/bin", "HOME=/tmp/home", "HTTP_PROXY=http://127.0.0.1:8080",
+		"TS_DEBUG_SAMPLE=1", "PORTABLE_TS_OPERATOR=nobody", "TS_AUTHKEY=redacted",
+		"TS_TEST_TOKEN=redacted", "GITHUB_API_TOKEN=redacted", "DAYTONA_API_KEY=redacted",
+		"IROH_SERVICES_API_SECRET=redacted", "CLOUDFLARE_ACCOUNT_ID=account-id",
+		"SSH_AUTH_SOCK=/tmp/agent.sock",
+	}
+	got := daemonChildEnv(input)
+	joined := strings.Join(got, "\n")
+	for _, want := range []string{"PATH=/usr/bin", "HOME=/tmp/home", "HTTP_PROXY=http://127.0.0.1:8080", "TS_DEBUG_SAMPLE=1"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("daemonChildEnv omitted %q from %q", want, joined)
+		}
+	}
+	for _, forbidden := range []string{
+		"PORTABLE_TS_OPERATOR=", "TS_AUTHKEY=", "TS_TEST_TOKEN=", "GITHUB_API_TOKEN=",
+		"DAYTONA_API_KEY=", "IROH_SERVICES_API_SECRET=", "CLOUDFLARE_ACCOUNT_ID=", "SSH_AUTH_SOCK=",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("daemonChildEnv retained %q in %q", forbidden, joined)
+		}
+	}
+}
+
+func TestCLIChildEnvPreservesSSHAgentOnlyForCLI(t *testing.T) {
+	input := []string{"PATH=/usr/bin", "SSH_AUTH_SOCK=/tmp/agent.sock", "TS_TEST_TOKEN=redacted"}
+	cli := strings.Join(cliChildEnv(input), "\n")
+	daemon := strings.Join(daemonChildEnv(input), "\n")
+	if !strings.Contains(cli, "SSH_AUTH_SOCK=/tmp/agent.sock") {
+		t.Fatal("CLI child environment did not preserve SSH_AUTH_SOCK")
+	}
+	if strings.Contains(daemon, "SSH_AUTH_SOCK=") {
+		t.Fatal("daemon child environment unexpectedly preserved SSH_AUTH_SOCK")
+	}
+	if strings.Contains(cli, "TS_TEST_TOKEN=") || strings.Contains(daemon, "TS_TEST_TOKEN=") {
+		t.Fatal("a secret token was preserved in a child environment")
+	}
+}
+
+func TestChildCommandScrubsAmbientCredentials(t *testing.T) {
+	t.Setenv("TS_TEST_TOKEN", "redacted")
+	t.Setenv("GITHUB_API_TOKEN", "redacted")
+	t.Setenv("DAYTONA_API_KEY", "redacted")
+	t.Setenv("PORTABLE_TS_OPERATOR", "nobody")
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:8080")
+	cmd := newChildCommand("/bin/true")
+	joined := strings.Join(cmd.Env, "\n")
+	for _, forbidden := range []string{"TS_TEST_TOKEN=", "GITHUB_API_TOKEN=", "DAYTONA_API_KEY=", "PORTABLE_TS_OPERATOR="} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("child environment retained %q", forbidden)
+		}
+	}
+	if !strings.Contains(joined, "HTTP_PROXY=http://127.0.0.1:8080") {
+		t.Fatal("child environment did not preserve HTTP_PROXY")
+	}
+	for _, name := range []string{"TS_TEST_TOKEN", "GITHUB_API_TOKEN", "DAYTONA_API_KEY", "PORTABLE_TS_OPERATOR"} {
+		if _, ok := os.LookupEnv(name); ok {
+			t.Errorf("parent environment still contains %s after child creation", name)
+		}
+	}
+}
+
 func TestSanitizeHostname(t *testing.T) {
 	tests := map[string]string{
 		"Altare":             "altare",
@@ -150,11 +314,11 @@ func TestSetHostnameInvokesUpstreamSet(t *testing.T) {
 	dir := t.TempDir()
 	argsPath := filepath.Join(dir, "args.txt")
 	cliPath := filepath.Join(dir, "fake-tailscale")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGS_PATH\"\n"
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$TMPDIR/args.txt\"\n"
 	if err := os.WriteFile(cliPath, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARGS_PATH", argsPath)
+	t.Setenv("TMPDIR", dir)
 	if err := setHostname(cliPath, "/tmp/test.sock", "altare-2"); err != nil {
 		t.Fatal(err)
 	}
@@ -172,11 +336,11 @@ func TestSetOperatorInvokesUpstreamSet(t *testing.T) {
 	dir := t.TempDir()
 	argsPath := filepath.Join(dir, "args.txt")
 	cliPath := filepath.Join(dir, "fake-tailscale")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGS_PATH\"\n"
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$TMPDIR/args.txt\"\n"
 	if err := os.WriteFile(cliPath, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARGS_PATH", argsPath)
+	t.Setenv("TMPDIR", dir)
 	if err := setOperator(cliPath, "/tmp/test.sock", "nobody"); err != nil {
 		t.Fatal(err)
 	}
@@ -398,11 +562,11 @@ func TestInitialUpSkipsOperatorInSingleUserProfile(t *testing.T) {
 	dir := t.TempDir()
 	argsPath := filepath.Join(dir, "args.txt")
 	cli := filepath.Join(dir, "fake-tailscale")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGS_PATH\"\n"
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$TMPDIR/args.txt\"\n"
 	if err := os.WriteFile(cli, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARGS_PATH", argsPath)
+	t.Setenv("TMPDIR", dir)
 	c := runtimeConfig{
 		hostname:        "portable-test",
 		socketPath:      filepath.Join(dir, "tailscaled.sock"),
@@ -434,12 +598,12 @@ if [ "$2" = "get" ] && [ "$3" = "operator" ]; then
   printf 'nobody\n'
   exit 0
 fi
-printf '%s\n' "$@" > "$ARGS_PATH"
+printf '%s\n' "$@" > "$TMPDIR/args.txt"
 `
 	if err := os.WriteFile(cli, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARGS_PATH", argsPath)
+	t.Setenv("TMPDIR", dir)
 	c := runtimeConfig{
 		hostname:        "portable-test",
 		socketPath:      filepath.Join(dir, "tailscaled.sock"),
@@ -471,12 +635,12 @@ if [ "$2" = "get" ] && [ "$3" = "operator" ]; then
   printf 'nobody\n'
   exit 0
 fi
-printf '%s\n' "$@" > "$ARGS_PATH"
+printf '%s\n' "$@" > "$TMPDIR/args.txt"
 `
 	if err := os.WriteFile(cli, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARGS_PATH", argsPath)
+	t.Setenv("TMPDIR", dir)
 	c := runtimeConfig{
 		hostname:   "portable-test",
 		socketPath: filepath.Join(dir, "tailscaled.sock"),
@@ -502,10 +666,10 @@ for arg in "$@"; do
   case "$arg" in
     --auth-key=file:*)
       keyfile="${arg#--auth-key=file:}"
-      printf '%s\n' "$keyfile" > "$OBSERVED_PATH"
-      cat "$keyfile" >> "$OBSERVED_PATH"
-      printf '\n' >> "$OBSERVED_PATH"
-      stat -c '%a' "$keyfile" >> "$OBSERVED_PATH"
+      printf '%s\n' "$keyfile" > "$TMPDIR/observed.txt"
+      cat "$keyfile" >> "$TMPDIR/observed.txt"
+      printf '\n' >> "$TMPDIR/observed.txt"
+      stat -c '%a' "$keyfile" >> "$TMPDIR/observed.txt"
       ;;
   esac
 done
@@ -513,7 +677,7 @@ done
 	if err := os.WriteFile(cli, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("OBSERVED_PATH", observed)
+	t.Setenv("TMPDIR", dir)
 	c := runtimeConfig{
 		hostname:   "portable-test",
 		socketPath: filepath.Join(dir, "tailscaled.sock"),
@@ -545,18 +709,18 @@ for arg in "$@"; do
   case "$arg" in
     --auth-key=file:*)
       keyfile="${arg#--auth-key=file:}"
-      printf '%s\n' "$keyfile" > "$KEY_PATH_FILE"
+      printf '%s\n' "$keyfile" > "$TMPDIR/key-path"
       ;;
   esac
 done
-: > "$STARTED_FILE"
+: > "$TMPDIR/started"
 exec sleep 30
 `
 	if err := os.WriteFile(cli, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("STARTED_FILE", started)
-	t.Setenv("KEY_PATH_FILE", keyPathFile)
+	t.Setenv("TMPDIR", dir)
+
 	c := runtimeConfig{
 		hostname:   "portable-cancel-test",
 		socketPath: filepath.Join(dir, "tailscaled.sock"),

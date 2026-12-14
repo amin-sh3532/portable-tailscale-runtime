@@ -73,6 +73,14 @@ Useful commands:
 
 To use a separate state directory or socket, set PORTABLE_TS_STATE_DIR and PORTABLE_TS_SOCKET in the environment.
 
+## Runtime environment and credential handling
+
+`portable-ts run` re-executes itself once with a filtered environment before starting the daemon. The long-running supervisor and `tailscaled` receive only documented runtime settings (such as PATH/HOME, locale, proxy configuration, `TS_LOGS_DIR`, and non-secret `TS_DEBUG_*` knobs); unrelated project variables and ambient API tokens from Sigillo or the calling shell are not inherited. The daemon does not receive `SSH_AUTH_SOCK`; that variable is retained only for short-lived CLI subprocesses that may need the user's SSH agent.
+
+`TS_AUTHKEY`, when supplied for first enrollment or machine-auth recovery, is moved across the re-exec boundary through a mode-0600 temporary file. The wrapper reads and removes that file before starting `tailscaled`, then passes the key only to the one-shot `tailscale up` CLI through its own mode-0600 temporary file. The key is not kept in the wrapper or daemon environment. `PORTABLE_TS_OPERATOR` is read by the wrapper as non-secret configuration and is not passed to `tailscaled`.
+
+Proxy environment variables are deliberately preserved because they may be required to reach the control plane. Treat any credentials embedded in proxy URLs as runtime credentials; do not put unrelated API tokens or project secrets in proxy variables.
+
 ## Linux build profiles
 
 ### Peer-credential profile (recommended for ordinary Linux)
