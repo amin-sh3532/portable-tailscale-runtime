@@ -16,16 +16,26 @@ jobs:
           go-version: '1.27.4'
           cache: true
       - name: Test
-        run: go test ./...
+        run: |
+          go test ./...
+          go test -tags ts_omit_unixsocketidentity ./...
       - name: Vet
-        run: go vet ./...
+        run: |
+          go vet ./...
+          go vet -tags ts_omit_unixsocketidentity ./...
       - name: Build Linux binaries
         run: VERSION=ci scripts/build-linux.sh
       - name: Smoke test embedded CLI
         run: |
-          dist/portable-ts-linux-amd64 version
-          dist/portable-ts-linux-amd64 doctor
-          dist/portable-ts-linux-amd64 licenses | grep -q "tailscale.com/licenses/tailscale"
+          set -euo pipefail
+          for artifact in dist/portable-ts-linux-amd64 dist/portable-ts-linux-amd64-peercred; do
+            "$artifact" version
+            "$artifact" doctor --state-dir "$RUNNER_TEMP/doctor-$(basename "$artifact")"
+            "$artifact" licenses | grep -q "tailscale.com/licenses/tailscale"
+          done
+          dist/portable-ts-linux-amd64 version | grep -q 'profile=single-user'
+          dist/portable-ts-linux-amd64-peercred version | grep -q 'profile=peercred'
+          file dist/portable-ts-linux-amd64 dist/portable-ts-linux-arm64 dist/portable-ts-linux-amd64-peercred dist/portable-ts-linux-arm64-peercred
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -33,6 +43,8 @@ jobs:
           path: |
             dist/portable-ts-linux-amd64
             dist/portable-ts-linux-arm64
+            dist/portable-ts-linux-amd64-peercred
+            dist/portable-ts-linux-arm64-peercred
             dist/SHA256SUMS
             dist/TAILSCALE-LICENSE
             dist/THIRD_PARTY_NOTICES.md

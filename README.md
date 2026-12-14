@@ -41,14 +41,14 @@ go vet -tags ts_omit_unixsocketidentity ./...
 VERSION=v0.2.0 TAILSCALE_VERSION=v1.106.5 scripts/build-linux.sh
 ```
 
-For production releases, push a stable `vX.Y.Z` tag. The stable-release workflow rebuilds, verifies, and attaches both architecture binaries, checksums, and license notices to the GitHub Release. Prerelease tags containing a hyphen are not published by that workflow.
+For production releases, push a stable `vX.Y.Z` tag. The stable-release workflow rebuilds, verifies, and attaches both build profiles for both architectures, checksums, and license notices to the GitHub Release. Prerelease tags containing a hyphen are not published by that workflow.
 
-The build script compiles upstream tailscaled and tailscale for each target, embeds them into portable-ts, and emits:
-- dist/portable-ts-linux-amd64
-- dist/portable-ts-linux-arm64
-- dist/TAILSCALE-LICENSE
-- dist/THIRD_PARTY_NOTICES.md
-- dist/SHA256SUMS
+The build script compiles upstream tailscaled and tailscale for each target, embeds them into portable-ts, and emits two profiles for each architecture:
+- dist/portable-ts-linux-amd64 and dist/portable-ts-linux-arm64 — single-user compatibility profile.
+- dist/portable-ts-linux-amd64-peercred and dist/portable-ts-linux-arm64-peercred — upstream Unix socket peer-credential profile.
+- dist/TAILSCALE-LICENSE, dist/THIRD_PARTY_NOTICES.md, and dist/SHA256SUMS.
+
+The version and doctor commands report the embedded build profile. The unsuffixed artifact names are retained for compatibility with v0.2.0.
 
 The embedded binaries are generated build artifacts and are not committed to the repository.
 
@@ -73,9 +73,37 @@ Useful commands:
 
 To use a separate state directory or socket, set PORTABLE_TS_STATE_DIR and PORTABLE_TS_SOCKET in the environment.
 
-## Restricted single-user environments (proot/containers)
+## Linux build profiles
 
-Linux release binaries are built with upstream Tailscale's `ts_omit_unixsocketidentity` build tag. This disables LocalAPI peer-UID authorization, which otherwise assumes a privileged bootstrap step to configure an operator and can prevent an unprivileged proot process from configuring its own daemon. The runtime compensates by treating the LocalAPI socket as a same-user capability: the state directory is forced to mode `0700`, and upstream creates the LocalAPI socket with mode `0600`. Keep the state directory and socket inside a private per-user filesystem location. Any process running as the same OS user can control this isolated node; do not share that account with untrusted workloads. This does not grant host root, TUN, NET_ADMIN, or host-route access.
+### Peer-credential profile (recommended for ordinary Linux)
+
+Use the `-peercred` artifact on ordinary Linux hosts. It keeps upstream Unix socket peer-UID/PID identity enabled. A non-root daemon owner can operate its own node; an explicitly configured operator can write preferences with `portable-ts set --operator=USERNAME`; other local UIDs are read-only. The operator role is not local-admin. Root-only LocalAPI operations, including serving filesystem paths or Unix sockets, remain restricted to root. The default systemd service runs as the dedicated `portable-ts` user, which can manage its own daemon without granting other UIDs write access.
+
+Configure an operator as the daemon owner after the daemon has started:
+
+```sh
+portable-ts set --operator=USERNAME
+```
+
+For the systemd service installed by this repository, add the operator to the service's dedicated group so it can traverse the `0750` runtime directory, then start a fresh login session to pick up the supplementary group:
+
+```sh
+sudo usermod -aG portable-ts USERNAME
+```
+
+The operator then uses the same `portable-ts` binary and the service socket. Its own private default state/cache directory is used only to extract the embedded CLI; do not point `PORTABLE_TS_STATE_DIR` at the daemon's private state directory:
+
+```sh
+PORTABLE_TS_SOCKET=/run/portable-ts/tailscaled.sock portable-ts set --accept-dns=false
+```
+
+If the daemon uses a custom socket path, substitute that path. Keep the socket parent restricted to the daemon owner and an explicitly shared group (the service uses mode `0750` and group `portable-ts`); do not make it world-traversable merely to enable operator access. The socket itself uses upstream peer-credential permissions. Keep the daemon's state directory private (0700). Members of the shared group can connect/read status, but only the configured operator UID and daemon owner can perform ordinary writes. Operators cannot serve filesystem paths or Unix sockets; those operations remain root-only.
+
+### Single-user compatibility profile (PRoot/restricted containers)
+
+The unsuffixed artifacts retain upstream's `ts_omit_unixsocketidentity` build tag. Use them only when the environment's kernel UID mapping prevents the daemon from recognizing its own LocalAPI peer identity, as in the tested Altare PRoot environment (namespace UID 0, kernel peer UID 988). This profile disables per-UID LocalAPI authorization and treats the socket as a same-user capability: the state directory is forced to mode 0700 and the LocalAPI socket is created with mode 0600. Any process running as the same OS user can control this isolated node; do not share that account with untrusted workloads. This does not grant host root, TUN, NET_ADMIN, or host-route access.
+
+Do not use the single-user profile as a substitute for multi-user authorization on a normal Linux host. Conversely, do not assume the peer-credential profile will bootstrap correctly inside PRoot when namespace and kernel UIDs differ.
 
 ## Userspace-mode boundary
 
@@ -95,7 +123,7 @@ The doctor command queries live LocalAPI status when the daemon is running. It r
 
 ## Install as a service
 
-Run sudo scripts/install-runtime.sh dist/portable-ts-linux-amd64 portable-altare. The installer creates the service but does not start or enable it. Review /etc/portable-ts/runtime.env first, then enable portable-ts.service.
+For ordinary Linux, run sudo scripts/install-runtime.sh dist/portable-ts-linux-amd64-peercred portable-node. For PRoot environments with kernel UID translation, use the unsuffixed single-user artifact instead. The installer creates the service but does not start or enable it. Review /etc/portable-ts/runtime.env first, then enable portable-ts.service.
 
 The service uses a separate LocalAPI socket and state file; it does not connect to or alter another tailscaled instance.
 

@@ -24,6 +24,7 @@ import (
 
 var version = "dev"
 var upstreamVersion = "1.106.5"
+var buildProfile = "unbundled"
 
 type runtimeConfig struct {
 	hostname, stateDir, socketPath, authKey, loginServer, socks5Server, httpProxy string
@@ -54,7 +55,7 @@ func main() {
 	case "help", "--help", "-h":
 		usage()
 	case "version", "--version", "-v":
-		fmt.Printf("portable-ts %s (Tailscale %s)\n", version, upstreamVersion)
+		fmt.Println(formatVersionLine(version, upstreamVersion, buildProfile))
 	case "doctor":
 		if err := doctor(os.Args[2:]); err != nil {
 			log.Fatal(err)
@@ -76,6 +77,7 @@ func main() {
 func usage() {
 	fmt.Printf(`Portable Tailscale Runtime %s
 Embedded upstream Tailscale: %s
+Build profile: %s
 
 Usage:
   portable-ts run [flags]       Start isolated userspace Tailscale daemon
@@ -107,14 +109,18 @@ Examples:
 Uses official Tailscale userspace networking: no TUN and no host-route changes.
 Node tags, ACLs and SSH policy are controlled by the tailnet control plane.
 This launcher does not assign or hardcode tag names or access rules.
-`, version, upstreamVersion)
+`, version, upstreamVersion, buildProfile)
 }
+func formatVersionLine(version, upstreamVersion, profile string) string {
+	return fmt.Sprintf("portable-ts %s (Tailscale %s; profile=%s)", version, upstreamVersion, profile)
+}
+
 func doctor(args []string) error {
 	stateDir, socket, err := parseDoctorArgs(args)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("portable-ts %s\nEmbedded Tailscale: %s\nPlatform: %s/%s\nNetworking: userspace (no TUN, no host-route changes)\nState: %s\nSocket: %s\n", version, upstreamVersion, runtime.GOOS, runtime.GOARCH, stateDir, socket)
+	fmt.Printf("portable-ts %s\nEmbedded Tailscale: %s\nBuild profile: %s\nPlatform: %s/%s\nNetworking: userspace (no TUN, no host-route changes)\nState: %s\nSocket: %s\n", version, upstreamVersion, buildProfile, runtime.GOOS, runtime.GOARCH, stateDir, socket)
 	for _, k := range []string{"TS_AUTHKEY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"} {
 		if os.Getenv(k) != "" {
 			fmt.Printf("%s: configured\n", k)

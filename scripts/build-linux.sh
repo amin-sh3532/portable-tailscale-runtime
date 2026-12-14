@@ -12,29 +12,46 @@ if [[ "v${TAILSCALE_MOD_VERSION}" != "${MODULE_VERSION}" ]]; then
 fi
 ASSET_DIR="internal/embedded/assets"
 mkdir -p "$ASSET_DIR" dist
+rm -f dist/portable-ts-linux-* dist/SHA256SUMS
 trap 'rm -f "$ASSET_DIR/tailscaled" "$ASSET_DIR/tailscale"' EXIT
 for ARCH in amd64 arm64; do
-  echo "Building upstream Tailscale ${TAILSCALE_VERSION} for linux/${ARCH}"
-  rm -f "$ASSET_DIR/tailscaled" "$ASSET_DIR/tailscale"
-  UPSTREAM_LDFLAGS="-s -w -buildid= -X tailscale.com/version.longStamp=${TAILSCALE_MOD_VERSION} -X tailscale.com/version.shortStamp=${TAILSCALE_MOD_VERSION}"
-  CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -mod=mod -tags ts_omit_unixsocketidentity -trimpath \
-    -ldflags="$UPSTREAM_LDFLAGS" \
-    -o "$ASSET_DIR/tailscaled" tailscale.com/cmd/tailscaled
-  CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -mod=mod -tags ts_omit_unixsocketidentity -trimpath \
-    -ldflags="$UPSTREAM_LDFLAGS" \
-    -o "$ASSET_DIR/tailscale" tailscale.com/cmd/tailscale
-  echo "Embedding upstream daemon and CLI into portable-ts"
-  CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -tags "portable_embed,ts_omit_unixsocketidentity" -trimpath \
-    -ldflags="-s -w -buildid= -X main.version=${VERSION} -X main.upstreamVersion=${TAILSCALE_MOD_VERSION}" \
-    -o "dist/portable-ts-linux-${ARCH}" ./cmd/portable-ts
-  chmod 0755 "dist/portable-ts-linux-${ARCH}"
+  for PROFILE in single-user peercred; do
+    UPSTREAM_TAGS=()
+    EMBED_TAGS="portable_embed"
+    if [[ "$PROFILE" == "single-user" ]]; then
+      UPSTREAM_TAGS=(-tags ts_omit_unixsocketidentity)
+      EMBED_TAGS+=",ts_omit_unixsocketidentity"
+    fi
+
+    echo "Building upstream Tailscale ${TAILSCALE_VERSION} for linux/${ARCH} profile=${PROFILE}"
+    rm -f "$ASSET_DIR/tailscaled" "$ASSET_DIR/tailscale"
+    UPSTREAM_LDFLAGS="-s -w -buildid= -X tailscale.com/version.longStamp=${TAILSCALE_MOD_VERSION} -X tailscale.com/version.shortStamp=${TAILSCALE_MOD_VERSION}"
+    CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -mod=mod "${UPSTREAM_TAGS[@]}" -trimpath \
+      -ldflags="$UPSTREAM_LDFLAGS" \
+      -o "$ASSET_DIR/tailscaled" tailscale.com/cmd/tailscaled
+    CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -mod=mod "${UPSTREAM_TAGS[@]}" -trimpath \
+      -ldflags="$UPSTREAM_LDFLAGS" \
+      -o "$ASSET_DIR/tailscale" tailscale.com/cmd/tailscale
+
+    OUTPUT="dist/portable-ts-linux-${ARCH}"
+    if [[ "$PROFILE" == "peercred" ]]; then
+      OUTPUT+="-peercred"
+    fi
+    echo "Embedding upstream daemon and CLI into ${OUTPUT}"
+    CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -tags "$EMBED_TAGS" -trimpath \
+      -ldflags="-s -w -buildid= -X main.version=${VERSION} -X main.upstreamVersion=${TAILSCALE_MOD_VERSION} -X main.buildProfile=${PROFILE}" \
+      -o "$OUTPUT" ./cmd/portable-ts
+    chmod 0755 "$OUTPUT"
+  done
 done
 cp "$(go env GOMODCACHE)/tailscale.com@v${TAILSCALE_MOD_VERSION}/LICENSE" dist/TAILSCALE-LICENSE
-cat > dist/THIRD_PARTY_NOTICES.md <<EOF
+cat > dist/THIRD_PARTY_NOTICES.md <<EOF2
 The embedded Tailscale daemon and CLI are built from tailscale.com ${TAILSCALE_VERSION}.
+Artifacts without a suffix use the single-user compatibility profile (ts_omit_unixsocketidentity).
+Artifacts ending in -peercred use upstream Unix socket peer-credential authorization.
 Tailscale source license: TAILSCALE-LICENSE (BSD 3-Clause).
 Tailscale third-party dependency notices and license texts: https://tailscale.com/licenses/tailscale
-EOF
+EOF2
 (cd dist && sha256sum portable-ts-linux-* TAILSCALE-LICENSE THIRD_PARTY_NOTICES.md > SHA256SUMS)
 echo "Build complete:"
 ls -lh dist/portable-ts-linux-* dist/TAILSCALE-LICENSE dist/THIRD_PARTY_NOTICES.md dist/SHA256SUMS

@@ -15,6 +15,14 @@ import (
 	"time"
 )
 
+func TestFormatVersionLineIncludesBuildProfile(t *testing.T) {
+	got := formatVersionLine("v0.3.0", "1.106.5", "peercred")
+	want := "portable-ts v0.3.0 (Tailscale 1.106.5; profile=peercred)"
+	if got != want {
+		t.Fatalf("formatVersionLine() = %q, want %q", got, want)
+	}
+}
+
 func TestSanitizeHostname(t *testing.T) {
 	tests := map[string]string{
 		"Altare":             "altare",

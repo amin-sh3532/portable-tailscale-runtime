@@ -2,6 +2,18 @@
 
 All notable changes to Portable Tailscale Runtime are documented here.
 
+## [Unreleased]
+
+### Added
+
+- Peer-credential Linux artifacts alongside the existing single-user compatibility profile, for per-UID LocalAPI authorization and optional operator users.
+- Build profile reporting in the version and doctor commands.
+
+### Changed
+
+- The build workflow now verifies and publishes both profiles for Linux AMD64 and ARM64. Unsuffixed artifact names remain the single-user/PRoot compatibility profile; `-peercred` artifacts use upstream Unix socket identity.
+- Documented that operator users can write preferences but do not receive root-only local-admin capabilities.
+
 ## [0.2.0] - 2026-12-14
 
 ### Highlights
