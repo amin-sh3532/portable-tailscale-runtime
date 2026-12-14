@@ -188,3 +188,10 @@ No production Tailscale service, host resolver file, ACL, sysctl, route, or pers
 - #45 remains open: three further raw `inotify_init1` probes on Altare returned `EMFILE`; only one inotify FD was visible across the 36-process PID namespace, so the exact host-level quota consumer remains unknown.
 - #46 remains open for physical same-UID Tailnet E2E because the current SSH policy rejects that login user before the daemon's same-UID path.
 - #48 remains open for a persistent DNS-upstream decision.
+
+### Follow-up PRoot and Ghost Profile measurement — 2026-12-15
+
+- A transient `unshare -Ur` probe inside Altare PRoot failed with `Operation not permitted`. The process reports kernel UID/GID 988:988, `CapEff=0`, `NoNewPrivs=1`, and `Seccomp=2`; `/proc/sys/user/max_user_namespaces` is nonzero (1,028,420). This points to the container security boundary, not a zero user-namespace quota. No namespace or host security setting was changed.
+- Restarted only the isolated Altare runtime with the same state and node identity at `--verbose=0`. It rejoined online with the same IP and retained the true-vale Exit Node selection.
+- A 10-second idle sample of wrapper plus daemon measured 96,616 KiB combined PSS (~94.35 MiB), 15 threads, 27 FDs, zero CPU tick delta, and zero `/proc/<pid>/io` read/write byte delta. The sample excludes the parent Sigillo process and the rest of the container; it is not a statistical benchmark.
+- After restart, SOCKS5 remote DNS and HTTP proxy hostname requests for three public domains all returned HTTP 200 through true vale, with egress `67.213.121.191`. Three raw inotify probes still returned `EMFILE` (errno 24), confirming that the inotify issue persists independently.
