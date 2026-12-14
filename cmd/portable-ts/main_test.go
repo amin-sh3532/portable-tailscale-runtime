@@ -328,7 +328,7 @@ done
 		socketPath: filepath.Join(dir, "tailscaled.sock"),
 		authKey:    "tskey-auth-test-secret",
 	}
-	if err := initialUp(cli, c); err != nil {
+	if err := initialUp(context.Background(), cli, c); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(observed)
@@ -341,5 +341,76 @@ done
 	}
 	if _, err := os.Stat(lines[0]); !os.IsNotExist(err) {
 		t.Fatalf("temporary auth-key file still exists (stat err=%v)", err)
+	}
+}
+
+func TestInitialUpStopsChildOnContextCancellationAndCleansAuthKey(t *testing.T) {
+	dir := t.TempDir()
+	started := filepath.Join(dir, "started")
+	keyPathFile := filepath.Join(dir, "key-path")
+	cli := filepath.Join(dir, "fake-tailscale")
+	script := `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    --auth-key=file:*)
+      keyfile="${arg#--auth-key=file:}"
+      printf '%s\n' "$keyfile" > "$KEY_PATH_FILE"
+      ;;
+  esac
+done
+: > "$STARTED_FILE"
+exec sleep 30
+`
+	if err := os.WriteFile(cli, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STARTED_FILE", started)
+	t.Setenv("KEY_PATH_FILE", keyPathFile)
+	c := runtimeConfig{
+		hostname:   "portable-cancel-test",
+		socketPath: filepath.Join(dir, "tailscaled.sock"),
+		authKey:    "tskey-auth-cancel-test",
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- initialUp(ctx, cli, c) }()
+
+	deadline := time.After(2 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("fake tailscale CLI did not start")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	keyPathBytes, err := os.ReadFile(keyPathFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := strings.TrimSpace(string(keyPathBytes))
+	keyInfo, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatalf("temporary auth key should exist while CLI is running: %v", err)
+	}
+	if got := keyInfo.Mode().Perm(); got != 0600 {
+		t.Fatalf("temporary auth-key mode = %04o, want 0600", got)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("initialUp error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("initialUp did not stop the child CLI promptly after cancellation")
+	}
+	if _, err := os.Stat(keyPath); !os.IsNotExist(err) {
+		t.Fatalf("temporary auth-key file remains after cancellation (stat err=%v)", err)
 	}
 }
