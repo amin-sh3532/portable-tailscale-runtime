@@ -30,7 +30,7 @@ State and extracted executables are stored under the configured state directory,
 
 Requires Go 1.27.4 or newer and network access to download the pinned upstream dependencies.
 
-Run go test ./..., go vet ./..., then VERSION=0.2.0-rc.1 TAILSCALE_VERSION=v1.106.5 scripts/build-linux.sh.
+Run go test ./..., go vet ./..., then VERSION=v0.2.0-rc.3 TAILSCALE_VERSION=v1.106.5 scripts/build-linux.sh.
 
 The build script compiles upstream tailscaled and tailscale for each target, embeds them into portable-ts, and emits:
 - dist/portable-ts-linux-amd64
@@ -70,7 +70,13 @@ Linux release binaries are built with upstream Tailscale's `ts_omit_unixsocketid
 
 This profile does not create a host Tailscale network interface or install Tailscale IP routes into the host network namespace. Ordinary host applications do not automatically route through the tailnet; use the bundled CLI, or explicitly enable the optional SOCKS5/HTTP proxy for applications that support it. The upstream userspace engine does not install MagicDNS into the container's ordinary resolver, so applications using getaddrinfo/getent may resolve public ts.net edge addresses or fail to resolve tailnet names. The bundled Tailscale CLI resolves peer names from its network map.
 
-The no-TUN boundary also applies to inbound packets for the node's Tailscale IP: they are not automatically delivered to the container's ordinary host network stack. In the Altare proot test, peer-to-node ICMP ping timed out while Tailscale TSMP and PeerAPI probes succeeded and the direct WireGuard path was established. Treat CLI-level connectivity, PeerAPI/TSMP, host DNS, and host-stack ICMP as separate capabilities. Some kernel-mode features and host DNS integration are not available in this portable profile.
+SOCKS5 DNS modes must be distinguished: `socks5` resolves names on the client before sending traffic through the proxy, while `socks5h`/`--socks5-hostname` asks the proxy-side resolver to resolve them. In restricted userspace deployments, remote DNS can fail when the exit node has no upstream resolvers (for example, when another Tailscale daemon owns the host resolver). Verify the selected exit node's DNS path separately; do not treat successful SOCKS5 IP traffic as proof that remote DNS works.
+
+The no-TUN boundary also applies to inbound packets for the node's Tailscale IP: they are not automatically delivered to the container's ordinary host network stack. In Altare proot, peer-to-node ICMP ping timed out while Tailscale TSMP and PeerAPI probes succeeded. Direct UDP is network-dependent: an earlier test established a direct WireGuard path, while a later retest remained on DERP even though both peers reported UDP=true. Treat CLI-level connectivity, PeerAPI/TSMP, host DNS, host-stack ICMP, and direct-vs-DERP path as separate capabilities. Some kernel-mode features and host DNS integration are not available in this portable profile.
+
+Exit-node advertisement and selection are handled by the official Tailscale daemon. Because this profile has no TUN and does not install host routes, selecting an exit node does not redirect ordinary host traffic. Applications can use the optional SOCKS5/HTTP proxy instead. In the Altare test, SOCKS5 traffic selected `true-vale` as its exit node and exited with `true-vale`'s public IP (`67.213.121.191`), while ordinary host traffic continued to exit directly through Altare (`88.211.218.115`).
+
+Tailscale SSH server mode is also supported by the upstream daemon. Network ACLs/grants and the separate SSH policy are both relevant: a TCP/22 grant does not imply that every Unix login name is permitted. In the Altare test, the `root` login was permitted while `container` and `nobody` were denied by the tailnet SSH policy.
 
 Restricted proot environments may deny the privileged SO_RCVBUFFORCE/SO_SNDBUFFORCE socket options. Upstream Tailscale then falls back to ordinary SO_RCVBUF/SO_SNDBUF, which the kernel caps at net.core.rmem_max/net.core.wmem_max and can reduce throughput. On the tested Altare environment, both max values are 212992 bytes and ss reports 425984-byte receive/send socket buffers after Linux buffer accounting. The doctor command reports the available rmem/wmem sysctl values; it does not try to change host sysctls. If the environment has no externally usable IPv6 route, the node remains IPv4-capable and can use DERP. Missing TUN/TPM devices and fake-router warnings are expected in this no-TUN userspace profile and do not alone indicate that the node failed to start.
 

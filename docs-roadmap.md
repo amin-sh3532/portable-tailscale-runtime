@@ -30,3 +30,59 @@
 - Do not claim kernel-mode VPN routing in userspace mode.
 - Do not enable Tailscale SSH server mode unless explicitly configured.
 - Do not claim end-to-end ACL or SSH-policy validation from build success alone.
+
+## Altare proot field validation (2026-12-14)
+
+- Used the reusable `TS_TEST_TOKEN` from Sigillo Dev. Two isolated nodes (`altare-2` and `altare-3`) enrolled without a browser login and received `tag:co-admin`, `tag:ssh`, and `tag:exit` from the control plane.
+- Both nodes reached `Running` in userspace mode without TUN or host-route changes. The expected no-TUN fake-router and missing-TPM warnings appeared. UDP socket force-buffer options were denied and upstream fell back to the kernel limits (`rmem_max`/`wmem_max` 212992 bytes).
+- Tailscale SSH client operation from Altare to `true-vale` succeeded. From the co-admin test node, SSH to `altare-2` succeeded as `root`; `container` and `nobody` were denied by the configured SSH policy. A source node without the matching SSH source identity timed out; do not treat a TCP/22 network grant as proof of SSH-policy permission.
+- `altare-2` advertised itself as an exit node. A test client selected `true-vale` as its exit node and used the optional SOCKS5 listener; SOCKS egress returned `67.213.121.191`, while ordinary host egress remained `88.211.218.115`. This confirms application-level proxy routing without installing host routes.
+- Both ends reported UDP available and IPv4 endpoints, but the latest Altare-to-true-vale probes remained on DERP (Amsterdam); direct UDP was not established in this retest. IPv6 had no externally usable route. Keep DERP fallback as a supported path and treat direct connectivity as environment-dependent.
+- Restarting an enrolled daemon preserved its node state, tags, SSH-server preference, and exit-node advertisement. It exposed issue #16: the wrapper did not reapply an explicitly supplied hostname on an existing state, and the node reverted to the container's generated hostname. The hostname reapplication fix and regression tests are in PR #15. A versioned `v0.2.0-rc.3` build passed repeated Altare restarts: `altare-2` retained its hostname, DNS name, tags, SSH-server setting, and exit-node advertisement.
+- The existing `ofm-funnel` process and port 42690 remained healthy and untouched throughout testing.
+
+## Cross-runtime interoperability matrix (required release gate)
+
+Every feature must be validated in both directions and across the portable runtime and the official Tailscale client/daemon. A successful build, login, ping, or LocalAPI status alone is not feature validation.
+
+### SSH
+
+- Portable client -> portable SSH server, with an allowed source/destination/user policy.
+- Portable client -> official SSH server.
+- Official client -> portable SSH server.
+- Official client -> official SSH server as a baseline.
+- Verify both server advertisement (`RunSSH`, SSH host keys/capability, health) and actual remote command execution; test denied policy separately and confirm it is denied rather than hanging indefinitely.
+- Verify userspace client mode uses the upstream `tailscale ssh` proxy path and that the host OpenSSH client dependency is documented.
+
+### Exit Node
+
+- Verify an advertising node reports `Self.ExitNodeOption=true` and appears as an available peer to both portable and official clients.
+- Verify an advertising node cannot simultaneously select another exit node; test both transitions (advertise -> consume and consume -> advertise) after clearing the conflicting preference.
+- Verify consumer `ExitNodeStatus` identifies the selected node and is online.
+- Verify actual egress through SOCKS5 by comparing direct and proxied public IPs, not just preference state.
+- Test remote DNS (`socks5h` / `--socks5-hostname`) separately from client-side DNS (`socks5` / `--socks5`); record resolver source and failures.
+- In userspace mode, assert that host routes remain unchanged. Never describe a userspace SOCKS proxy as a host-wide kernel VPN.
+
+### Official-client/daemon interoperability
+
+- Test official Tailscale CLI against a portable node and portable CLI against an official node.
+- Test older and current upstream versions where available; compare status fields, peer capabilities, SSH, exit-node discovery/selection, PeerAPI, and DNS behavior.
+- Keep each daemon on an independent state directory and LocalAPI socket; do not attach a test CLI to or mutate a production socket unintentionally.
+- Validate tags and ACLs as control-plane results; never infer permission from a tag alone.
+
+### Other upstream features and network behavior
+
+- Exercise `serve`, `funnel`, `status`, `ip`, `tags`, `ping`, `netcheck`, `exit-node`, and optional SOCKS5/HTTP proxy commands through the embedded official CLI.
+- Validate PeerAPI/TSMP separately from host-stack ICMP, MagicDNS OS resolver integration, and application traffic.
+- Test IPv4, IPv6 availability, direct UDP and DERP fallback, and restart persistence independently.
+- Keep no-TUN boundaries explicit: no TUN creation, no host-route/DNS mutation by the isolated runtime, and no claim of host-wide routing.
+
+### Current live-test observations (2026-12-14)
+
+- SSH command execution succeeded portable -> portable in both directions between `altare-2` and `true-vale-rc3`.
+- `true-vale-rc3` advertised itself as an exit node and `altare-3` discovered it. Exit-node consumption showed an online `ExitNodeStatus`.
+- Actual egress through `true-vale-rc3` succeeded when the client resolved DNS locally; remote DNS through that exit node failed because its userspace DNS proxy had no upstream resolvers. Tracked in GitHub issue #17.
+- The reverse exit-node path (`true-vale-rc3` consuming `altare-2`) succeeded with SOCKS5 remote DNS and returned Altare's public IP.
+- These tests used CI artifact `portable-ts ci` with embedded Tailscale `1.106.5`; a versioned release build and cross-version official-daemon test remain separate gates.
+
+- The versioned `v0.2.0-rc.3` AMD64 and ARM64 artifacts built on true-vale; SHA256 verification passed. `go test ./...`, `go test -tags ts_omit_unixsocketidentity ./...`, `go vet ./...`, and `go vet -tags ts_omit_unixsocketidentity ./...` passed.

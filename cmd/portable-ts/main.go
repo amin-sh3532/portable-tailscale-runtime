@@ -206,6 +206,7 @@ func run(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	hostnameProvided := flagWasSet(fs, "hostname")
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
 	}
@@ -266,6 +267,11 @@ func run(args []string) error {
 			log.Printf("daemon remains running; use portable-ts up or approve the device in the admin console")
 		}
 	} else {
+		if hostnameProvided {
+			if err := setHostname(p.tailscale, c.socketPath, c.hostname); err != nil {
+				return fmt.Errorf("apply configured hostname: %w", err)
+			}
+		}
 		log.Printf("existing node state detected (backend=%s); preserving preferences", state)
 	}
 	log.Printf("runtime ready; use portable-ts status and portable-ts ssh user@host")
@@ -360,6 +366,24 @@ func getBackendState(cli, socket string) string {
 	_ = json.Unmarshal(out, &s)
 	return s.BackendState
 }
+
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+func setHostname(cli, socket, hostname string) error {
+	cmd := exec.Command(cli, "--socket="+socket, "set", "--hostname="+hostname)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
 func initialUp(cli string, c runtimeConfig) error {
 	args := []string{"--socket=" + c.socketPath, "up", "--hostname=" + c.hostname}
 	if c.loginServer != "" {
