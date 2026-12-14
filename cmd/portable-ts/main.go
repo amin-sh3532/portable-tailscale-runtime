@@ -278,7 +278,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	stateFile := filepath.Join(c.stateDir, "tailscaled.state")
+	stateFile := persistentStatePath(c.stateDir)
 	initialized := fileExists(stateFile)
 	da := []string{"--tun=userspace-networking", "--state=" + stateFile, "--statedir=" + c.stateDir, "--socket=" + c.socketPath, "--port=0", "--verbose=" + strconv.Itoa(c.verbose)}
 	if c.socks5Server != "" {
@@ -352,12 +352,24 @@ func run(args []string) error {
 		}
 	}
 }
+
+// persistentStatePath deliberately does not include the embedded upstream version.
+// Upgrades and rollbacks therefore reopen the same node identity when the state
+// directory is preserved.
+func persistentStatePath(stateDir string) string {
+	return filepath.Join(stateDir, "tailscaled.state")
+}
+
+func embeddedBinaryDir(stateDir, upstream, arch string) string {
+	return filepath.Join(stateDir, "bin", upstream, arch)
+}
+
 func extractBinaries(stateDir string) (binaryPaths, error) {
 	db, cb, err := embedded.Binaries()
 	if err != nil {
 		return binaryPaths{}, err
 	}
-	dir := filepath.Join(stateDir, "bin", upstreamVersion, runtime.GOARCH)
+	dir := embeddedBinaryDir(stateDir, upstreamVersion, runtime.GOARCH)
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return binaryPaths{}, err
 	}

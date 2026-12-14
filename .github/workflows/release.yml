@@ -1,0 +1,83 @@
+name: stable-release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing stable tag to build and publish (for example v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: ${{ !contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.27.4"
+          cache: true
+
+      - name: Test
+        run: |
+          go test ./...
+          go test -race ./...
+          go test -tags ts_omit_unixsocketidentity ./...
+          go vet ./...
+          go vet -tags ts_omit_unixsocketidentity ./...
+
+      - name: Build release artifacts
+        env:
+          VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          TAILSCALE_VERSION: v1.106.5
+        run: scripts/build-linux.sh
+
+      - name: Verify release artifacts
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check SHA256SUMS)
+          dist/portable-ts-linux-amd64 version
+          dist/portable-ts-linux-amd64 doctor
+          dist/portable-ts-linux-amd64 licenses | grep -q "tailscale.com/licenses/tailscale"
+          file dist/portable-ts-linux-amd64 dist/portable-ts-linux-arm64
+
+      - name: Prepare release notes
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          awk -v heading="## [${VERSION}]" '
+            index($0, heading) == 1 { found=1 }
+            found && /^## \[/ &&  index($0, heading) != 1 { exit }
+            found { print }
+          ' CHANGELOG.md > .release-notes.md
+          test -s .release-notes.md
+          sed -i "1c\\# Portable Tailscale Runtime ${RELEASE_TAG}" .release-notes.md
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: Portable Tailscale Runtime ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          body_path: .release-notes.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          files: |
+            dist/portable-ts-linux-amd64
+            dist/portable-ts-linux-arm64
+            dist/SHA256SUMS
+            dist/TAILSCALE-LICENSE
+            dist/THIRD_PARTY_NOTICES.md
