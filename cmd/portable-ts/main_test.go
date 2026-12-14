@@ -73,3 +73,23 @@ func TestEnsurePrivateDir(t *testing.T) {
 		t.Fatalf("state directory mode = %04o, want 0700", got)
 	}
 }
+
+func TestStatusResponseIncludesRestrictedRuntimeDiagnostics(t *testing.T) {
+	input := []byte(`{"BackendState":"Running","TUN":false,"Health":["SSH policy denies access"],"Self":{"HostName":"altare","DNSName":"altare-1.example.ts.net.","TailscaleIPs":["100.64.0.1"],"Tags":["tag:co-admin"],"Online":true,"Relay":"ams"}}`)
+	var status statusResponse
+	if err := json.Unmarshal(input, &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.BackendState != "Running" || status.TUN {
+		t.Fatalf("unexpected runtime state: %#v", status)
+	}
+	if len(status.Health) != 1 || status.Health[0] != "SSH policy denies access" {
+		t.Fatalf("unexpected health warnings: %#v", status.Health)
+	}
+	if status.Self.HostName != "altare" || status.Self.DNSName != "altare-1.example.ts.net." || !status.Self.Online || status.Self.Relay != "ams" {
+		t.Fatalf("unexpected self diagnostics: %#v", status.Self)
+	}
+	if len(status.Self.TailscaleIPs) != 1 || status.Self.TailscaleIPs[0] != "100.64.0.1" || len(status.Self.Tags) != 1 || status.Self.Tags[0] != "tag:co-admin" {
+		t.Fatalf("unexpected node identity: %#v", status.Self)
+	}
+}

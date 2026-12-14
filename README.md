@@ -22,7 +22,7 @@ The runtime embeds the real upstream tailscaled and tailscale programs built fro
 
 The tailnet control plane remains the source of truth for tags, ACLs/grants, SSH policy, device approval, and Funnel policy. The launcher contains no tag identifiers and no local ACL policy. Assign tags in the Tailscale Admin Console. The official daemon receives the resulting node metadata from the control plane.
 
-On a source node in userspace mode, use portable-ts ssh user@host; the official CLI creates the required userspace proxy connection. This command delegates the SSH protocol session to the host OpenSSH client, so the openssh-client package must be installed. Enabling the SSH server on this node is optional and is controlled through portable-ts set --ssh=true. It is not enabled by default.
+On a source node in userspace mode, use portable-ts ssh user@host; the official CLI creates the required userspace proxy connection. This command delegates the SSH protocol session to the host OpenSSH client, so the openssh-client package must be installed. Enabling the SSH server on this node is optional and is controlled through portable-ts set --ssh=true. It is not enabled by default. Assigning a node tag such as tag:co-admin does not by itself grant inbound Tailscale SSH access: the tailnet policy must also contain a matching SSH rule for the source, destination, and local login user. After enabling the server, inspect portable-ts status for control-plane health warnings; the message that no access controls allow anyone to access the device means the SSH policy still needs an administrator change.
 
 State and extracted executables are stored under the configured state directory, which should remain private (0700). The systemd service runs as the dedicated unprivileged portable-ts user. If SSH server mode is enabled on this node, its local user mapping is limited by the daemon's privileges and the SSH policy.
 
@@ -68,7 +68,11 @@ Linux release binaries are built with upstream Tailscale's `ts_omit_unixsocketid
 
 ## Userspace-mode boundary
 
-This profile does not create a host Tailscale network interface. Ordinary host applications do not automatically route through the tailnet; use the bundled CLI, or explicitly enable the optional SOCKS5/HTTP proxy for applications that support it. Some kernel-mode features and host DNS integration are not available in this portable profile.
+This profile does not create a host Tailscale network interface. Ordinary host applications do not automatically route through the tailnet; use the bundled CLI, or explicitly enable the optional SOCKS5/HTTP proxy for applications that support it. The upstream userspace engine does not install MagicDNS into the container's ordinary resolver, so applications using getaddrinfo/getent may resolve public ts.net edge addresses or fail to resolve tailnet names. The bundled Tailscale CLI resolves peer names from its network map. Some kernel-mode features and host DNS integration are not available in this portable profile.
+
+Restricted proot environments may also deny attempts to raise UDP socket buffers; upstream Tailscale falls back to kernel defaults, which can reduce throughput. If the environment has no externally usable IPv6 route, the node remains IPv4-capable and can use DERP. Missing TUN/TPM devices and fake-router warnings are expected in this no-TUN userspace profile and do not alone indicate that the node failed to start.
+
+The doctor command queries live LocalAPI status when the daemon is running. It reports node identity, assigned tags, Tailscale IPs, TUN mode, SSH server mode, and control-plane health warnings. It does not expose authentication URLs or keys.
 
 ## Install as a service
 

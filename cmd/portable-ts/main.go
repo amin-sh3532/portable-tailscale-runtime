@@ -32,10 +32,15 @@ type runtimeConfig struct {
 }
 type statusResponse struct {
 	BackendState string
+	Health       []string
+	TUN          bool
 	Self         struct {
-		HostName string
-		DNSName  string
-		Tags     []string
+		HostName     string
+		DNSName      string
+		TailscaleIPs []string
+		Tags         []string
+		Online       bool
+		Relay        string
 	}
 }
 type binaryPaths struct{ tailscaled, tailscale string }
@@ -109,6 +114,68 @@ func doctor() {
 			fmt.Printf("%s: configured\n", k)
 		} else {
 			fmt.Printf("%s: not set\n", k)
+		}
+	}
+
+	socket := defaultSocketPath()
+	if st, err := os.Stat(socket); err != nil || st.Mode()&os.ModeSocket == 0 {
+		fmt.Println("Daemon: not running (LocalAPI socket unavailable)")
+		return
+	}
+	p, err := extractBinaries(defaultStateDir())
+	if err != nil {
+		fmt.Printf("Live diagnostics: unavailable (extract embedded CLI: %v)\n", err)
+		return
+	}
+	out, err := exec.Command(p.tailscale, "--socket="+socket, "status", "--json").Output()
+	if err != nil {
+		fmt.Printf("Daemon: LocalAPI query failed (%v)\n", err)
+		return
+	}
+	var st statusResponse
+	if err := json.Unmarshal(out, &st); err != nil {
+		fmt.Printf("Daemon: could not decode LocalAPI status (%v)\n", err)
+		return
+	}
+	fmt.Printf("Backend state: %s\n", st.BackendState)
+	if st.Self.HostName != "" {
+		fmt.Printf("Node: %s\nDNS: %s\n", st.Self.HostName, strings.TrimSuffix(st.Self.DNSName, "."))
+		if len(st.Self.TailscaleIPs) > 0 {
+			fmt.Printf("Tailscale IPs: %s\n", strings.Join(st.Self.TailscaleIPs, ", "))
+		}
+		fmt.Printf("Online: %t\n", st.Self.Online)
+		if st.Self.Relay != "" {
+			fmt.Printf("DERP relay: %s\n", st.Self.Relay)
+		}
+		if len(st.Self.Tags) == 0 {
+			fmt.Println("Tags: none assigned by the control plane")
+		} else {
+			fmt.Printf("Tags: %s\n", strings.Join(st.Self.Tags, ", "))
+		}
+	} else {
+		fmt.Println("Node: not enrolled")
+	}
+	if st.TUN {
+		fmt.Println("TUN: enabled")
+	} else {
+		fmt.Println("TUN: disabled (expected in userspace mode)")
+	}
+	if prefs, err := exec.Command(p.tailscale, "--socket="+socket, "debug", "prefs").Output(); err == nil {
+		var pref struct{ RunSSH bool }
+		if json.Unmarshal(prefs, &pref) == nil {
+			if pref.RunSSH {
+				fmt.Println("Tailscale SSH server: enabled")
+			} else {
+				fmt.Println("Tailscale SSH server: disabled")
+			}
+		}
+	}
+	if len(st.Health) == 0 {
+		fmt.Println("Control-plane health: no warnings")
+	} else {
+		fmt.Println("Control-plane health warnings:")
+		for _, warning := range st.Health {
+			fmt.Printf("  - %s\n", warning)
 		}
 	}
 }
