@@ -1,12 +1,18 @@
 package main
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSanitizeHostname(t *testing.T) {
@@ -190,5 +196,150 @@ func TestUDPBufferLimitWarning(t *testing.T) {
 	got := udpBufferLimitWarning(212992, 212992)
 	if !strings.Contains(got, "below Tailscale's 7 MiB request") || !strings.Contains(got, "rmem_max=212992") || !strings.Contains(got, "wmem_max=212992") {
 		t.Fatalf("unexpected constrained-buffer warning: %q", got)
+	}
+}
+
+func TestPersistentStatePathIsVersionIndependent(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "node-state")
+	statePath := persistentStatePath(stateDir)
+	if want := filepath.Join(stateDir, "tailscaled.state"); statePath != want {
+		t.Fatalf("persistentStatePath() = %q, want %q", statePath, want)
+	}
+	oldBinaryDir := embeddedBinaryDir(stateDir, "1.106.5", "amd64")
+	newBinaryDir := embeddedBinaryDir(stateDir, "1.107.0", "amd64")
+	if oldBinaryDir == newBinaryDir {
+		t.Fatal("embedded binary directory must change with the upstream version")
+	}
+	if strings.HasPrefix(statePath, filepath.Join(stateDir, "bin")+string(os.PathSeparator)) {
+		t.Fatalf("persistent state path must not be nested under versioned binaries: %q", statePath)
+	}
+}
+
+func TestInstallEmbeddedWritesPrivateExecutableAndDigest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bin", "tailscaled")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("portable-test-binary")
+	if err := installEmbedded(path, payload); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("installed payload = %q, want %q", got, payload)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0700 {
+		t.Fatalf("binary mode = %04o, want 0700", st.Mode().Perm())
+	}
+	sum := sha256.Sum256(payload)
+	digest, err := os.ReadFile(path + ".sha256")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(digest)) != hex.EncodeToString(sum[:]) {
+		t.Fatalf("digest = %q, want %x", digest, sum)
+	}
+	// A second install with the same digest must be idempotent.
+	if err := installEmbedded(path, payload); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInstallEmbeddedRepairsCorruptDigest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tailscale")
+	if err := installEmbedded(path, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".sha256", []byte("corrupt\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := installEmbedded(path, []byte("replacement")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "replacement" {
+		t.Fatalf("binary = %q, want replacement", got)
+	}
+}
+
+func TestWaitForSocketReturnsWhenUnixSocketAppears(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tailscaled.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	done := make(chan error, 1)
+	if err := waitForSocket(context.Background(), path, done, time.Second); err != nil {
+		t.Fatalf("waitForSocket() error = %v", err)
+	}
+}
+
+func TestWaitForSocketReportsEarlyDaemonExit(t *testing.T) {
+	done := make(chan error, 1)
+	done <- errors.New("daemon crashed")
+	err := waitForSocket(context.Background(), filepath.Join(t.TempDir(), "missing.sock"), done, time.Second)
+	if err == nil || !strings.Contains(err.Error(), "exited before LocalAPI socket opened") {
+		t.Fatalf("waitForSocket() error = %v, want early-exit error", err)
+	}
+}
+
+func TestWaitForSocketHonorsTimeout(t *testing.T) {
+	done := make(chan error)
+	err := waitForSocket(context.Background(), filepath.Join(t.TempDir(), "missing.sock"), done, 20*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "timed out waiting for LocalAPI socket") {
+		t.Fatalf("waitForSocket() error = %v, want timeout", err)
+	}
+}
+
+func TestInitialUpUsesPrivateTemporaryAuthKeyFileAndCleansIt(t *testing.T) {
+	dir := t.TempDir()
+	observed := filepath.Join(dir, "observed.txt")
+	cli := filepath.Join(dir, "fake-tailscale")
+	script := `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    --auth-key=file:*)
+      keyfile="${arg#--auth-key=file:}"
+      printf '%s\n' "$keyfile" > "$OBSERVED_PATH"
+      cat "$keyfile" >> "$OBSERVED_PATH"
+      printf '\n' >> "$OBSERVED_PATH"
+      stat -c '%a' "$keyfile" >> "$OBSERVED_PATH"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(cli, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OBSERVED_PATH", observed)
+	c := runtimeConfig{
+		hostname:   "portable-test",
+		socketPath: filepath.Join(dir, "tailscaled.sock"),
+		authKey:    "tskey-auth-test-secret",
+	}
+	if err := initialUp(cli, c); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(observed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 3 || lines[1] != c.authKey || lines[2] != "600" {
+		t.Fatalf("auth-key handling output = %q, want key content and mode 600", data)
+	}
+	if _, err := os.Stat(lines[0]); !os.IsNotExist(err) {
+		t.Fatalf("temporary auth-key file still exists (stat err=%v)", err)
 	}
 }

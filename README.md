@@ -30,7 +30,18 @@ State and extracted executables are stored under the configured state directory,
 
 Requires Go 1.27.4 or newer and network access to download the pinned upstream dependencies.
 
-Run go test ./..., go vet ./..., then VERSION=v0.2.0-rc.3 TAILSCALE_VERSION=v1.106.5 scripts/build-linux.sh.
+Run the validation suite and build both Linux architectures:
+
+```bash
+go test ./...
+go test -race ./...
+go test -tags ts_omit_unixsocketidentity ./...
+go vet ./...
+go vet -tags ts_omit_unixsocketidentity ./...
+VERSION=v0.2.0 TAILSCALE_VERSION=v1.106.5 scripts/build-linux.sh
+```
+
+For production releases, push a stable `vX.Y.Z` tag. The stable-release workflow rebuilds, verifies, and attaches both architecture binaries, checksums, and license notices to the GitHub Release. Prerelease tags containing a hyphen are not published by that workflow.
 
 The build script compiles upstream tailscaled and tailscale for each target, embeds them into portable-ts, and emits:
 - dist/portable-ts-linux-amd64
@@ -92,6 +103,6 @@ The service uses a separate LocalAPI socket and state file; it does not connect 
 
 Run go test ./... and go vet ./....
 
-The portable wrapper is intentionally small. Networking, SSH protocol, ACL enforcement, Funnel, Serve, and the other supported Tailscale features remain upstream implementations rather than reimplementations in this repository.
+The portable wrapper is intentionally small. Networking, SSH protocol, ACL enforcement, Funnel, Serve, and the other supported Tailscale features remain upstream implementations rather than reimplementations in this repository. See [CHANGELOG.md](CHANGELOG.md) for release history and validation notes.
 
 Altare application-DNS verification: an application using SOCKS5 remote-DNS mode (socks5h / --socks5-hostname) successfully resolved a tailnet MagicDNS hostname and reached the peer's Tailscale SSH endpoint. Applications that need MagicDNS can use SOCKS5h. The container's ordinary OS resolver remains separate and may still return public ts.net edge addresses because no-TUN mode does not install MagicDNS into the host/container resolver.
