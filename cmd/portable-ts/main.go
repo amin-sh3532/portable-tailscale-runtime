@@ -138,8 +138,8 @@ func run(args []string) error {
 	if c.socketPath == "" {
 		c.socketPath = filepath.Join(c.stateDir, "tailscaled.sock")
 	}
-	if err := os.MkdirAll(c.stateDir, 0700); err != nil {
-		return err
+	if err := ensurePrivateDir(c.stateDir); err != nil {
+		return fmt.Errorf("prepare private state directory: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(c.socketPath), 0755); err != nil {
 		return err
@@ -399,6 +399,13 @@ func defaultSocketPath() string {
 	}
 	return filepath.Join(defaultStateDir(), "tailscaled.sock")
 }
+func ensurePrivateDir(path string) error {
+	if err := os.MkdirAll(path, 0700); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0700)
+}
+
 func fileExists(p string) bool { _, e := os.Stat(p); return e == nil }
 func sanitizeHostname(h string) string {
 	h = strings.ToLower(h)

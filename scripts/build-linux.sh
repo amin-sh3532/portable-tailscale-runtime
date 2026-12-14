@@ -16,14 +16,14 @@ trap 'rm -f "$ASSET_DIR/tailscaled" "$ASSET_DIR/tailscale"' EXIT
 for ARCH in amd64 arm64; do
   echo "Building upstream Tailscale ${TAILSCALE_VERSION} for linux/${ARCH}"
   rm -f "$ASSET_DIR/tailscaled" "$ASSET_DIR/tailscale"
-  CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -mod=mod -trimpath \
+  CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -mod=mod -tags ts_omit_unixsocketidentity -trimpath \
     -ldflags="-s -w -buildid=" \
     -o "$ASSET_DIR/tailscaled" tailscale.com/cmd/tailscaled
-  CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -mod=mod -trimpath \
+  CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -mod=mod -tags ts_omit_unixsocketidentity -trimpath \
     -ldflags="-s -w -buildid=" \
     -o "$ASSET_DIR/tailscale" tailscale.com/cmd/tailscale
   echo "Embedding upstream daemon and CLI into portable-ts"
-  CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -tags portable_embed -trimpath \
+  CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -tags "portable_embed,ts_omit_unixsocketidentity" -trimpath \
     -ldflags="-s -w -buildid= -X main.version=${VERSION} -X main.upstreamVersion=${TAILSCALE_MOD_VERSION}" \
     -o "dist/portable-ts-linux-${ARCH}" ./cmd/portable-ts
   chmod 0755 "dist/portable-ts-linux-${ARCH}"
