@@ -136,3 +136,59 @@ func TestSetHostnameInvokesUpstreamSet(t *testing.T) {
 		t.Fatalf("upstream args = %q, want %q", got, want)
 	}
 }
+
+func TestParseDoctorArgsCustomStateDir(t *testing.T) {
+	t.Setenv("PORTABLE_TS_STATE_DIR", "")
+	t.Setenv("PORTABLE_TS_SOCKET", "")
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	stateDir := filepath.Join(t.TempDir(), "altare-state")
+	gotState, gotSocket, err := parseDoctorArgs([]string{"--state-dir", stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotState != stateDir {
+		t.Fatalf("state dir = %q, want %q", gotState, stateDir)
+	}
+	if want := filepath.Join(stateDir, "tailscaled.sock"); gotSocket != want {
+		t.Fatalf("socket = %q, want %q", gotSocket, want)
+	}
+}
+
+func TestParseDoctorArgsExplicitSocket(t *testing.T) {
+	t.Setenv("PORTABLE_TS_STATE_DIR", "")
+	t.Setenv("PORTABLE_TS_SOCKET", "")
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	stateDir := filepath.Join(t.TempDir(), "state")
+	socket := filepath.Join(t.TempDir(), "custom.sock")
+	gotState, gotSocket, err := parseDoctorArgs([]string{"--state-dir=" + stateDir, "--socket=" + socket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotState != stateDir || gotSocket != socket {
+		t.Fatalf("got state=%q socket=%q, want state=%q socket=%q", gotState, gotSocket, stateDir, socket)
+	}
+}
+
+func TestParseDoctorArgsUsesEnvironment(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "env-state")
+	socket := filepath.Join(t.TempDir(), "env.sock")
+	t.Setenv("PORTABLE_TS_STATE_DIR", stateDir)
+	t.Setenv("PORTABLE_TS_SOCKET", socket)
+	gotState, gotSocket, err := parseDoctorArgs(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotState != stateDir || gotSocket != socket {
+		t.Fatalf("got state=%q socket=%q, want state=%q socket=%q", gotState, gotSocket, stateDir, socket)
+	}
+}
+
+func TestUDPBufferLimitWarning(t *testing.T) {
+	if got := udpBufferLimitWarning(7*1024*1024, 7*1024*1024); got != "" {
+		t.Fatalf("warning with sufficient limits = %q, want empty", got)
+	}
+	got := udpBufferLimitWarning(212992, 212992)
+	if !strings.Contains(got, "below Tailscale's 7 MiB request") || !strings.Contains(got, "rmem_max=212992") || !strings.Contains(got, "wmem_max=212992") {
+		t.Fatalf("unexpected constrained-buffer warning: %q", got)
+	}
+}
