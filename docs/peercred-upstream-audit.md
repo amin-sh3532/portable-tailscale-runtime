@@ -186,7 +186,7 @@ No production Tailscale service, host resolver file, ACL, sysctl, route, or pers
 - #44 closed after physical operator-durability E2E and passing CI.
 - #47 closed after physical Sigillo environment-scrubbing E2E and passing validation.
 - #45 remains open: three further raw `inotify_init1` probes on Altare returned `EMFILE`; only one inotify FD was visible across the 36-process PID namespace, so the exact host-level quota consumer remains unknown.
-- #46 remains open for physical same-UID Tailnet E2E because the current SSH policy rejects that login user before the daemon's same-UID path.
+- #46 closed after investigation: upstream same-UID TailSSH works as UID 999, but the current Tailnet SSH policy maps only root and runner, so it rejects portable-ts before the daemon. A physical same-UID Tailnet retest is deferred until an explicitly approved narrow policy rule is added.
 - #48 remains open for a persistent DNS-upstream decision.
 
 ### Follow-up PRoot and Ghost Profile measurement — 2026-12-15
