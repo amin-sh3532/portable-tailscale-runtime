@@ -11,6 +11,15 @@ if [[ "v${TAILSCALE_MOD_VERSION}" != "${MODULE_VERSION}" ]]; then
   echo "Requested Tailscale ${TAILSCALE_VERSION} does not match go.mod (${MODULE_VERSION})." >&2
   exit 1
 fi
+# Guard against experimental appliance commands pulling clientupdate back
+# into the CLI after the ordinary updater has been omitted.
+for PACKAGE in tailscale.com/cmd/tailscaled tailscale.com/cmd/tailscale; do
+  if go list -deps -tags ts_omit_clientupdate,ts_omit_flashappliance "$PACKAGE" |
+    grep -Eq '^tailscale.com/clientupdate(/|$)'; then
+    echo "clientupdate unexpectedly remains in the Portable dependency graph: $PACKAGE" >&2
+    exit 1
+  fi
+done
 ASSET_DIR="internal/embedded/assets"
 mkdir -p "$ASSET_DIR" dist
 rm -f dist/portable-ts-linux-* dist/SHA256SUMS
@@ -19,10 +28,10 @@ for ARCH in amd64 arm64; do
   for PROFILE in single-user peercred; do
     # Portable has no updater. Omit the upstream client-update feature from
     # both embedded programs and the wrapper build for every profile.
-    UPSTREAM_TAGS=(-tags ts_omit_clientupdate)
-    EMBED_TAGS="portable_embed,ts_omit_clientupdate"
+    UPSTREAM_TAGS=(-tags ts_omit_clientupdate,ts_omit_flashappliance)
+    EMBED_TAGS="portable_embed,ts_omit_clientupdate,ts_omit_flashappliance"
     if [[ "$PROFILE" == "single-user" ]]; then
-      UPSTREAM_TAGS=(-tags ts_omit_clientupdate,ts_omit_unixsocketidentity)
+      UPSTREAM_TAGS=(-tags ts_omit_clientupdate,ts_omit_flashappliance,ts_omit_unixsocketidentity)
       EMBED_TAGS+=",ts_omit_unixsocketidentity"
     fi
 

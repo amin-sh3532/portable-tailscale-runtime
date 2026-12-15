@@ -9,6 +9,11 @@ artifact or its service.
 - The embedded daemon and CLI are built with Tailscale's
   ts_omit_clientupdate build tag. Automatic-update capability is therefore
   unsupported and is not advertised by the daemon.
+- The CLI is also built with ts_omit_flashappliance. This removes the
+  experimental flash-appliance and pve-appliance commands, which can write
+  raw disks or create VMs on a host and are outside the ordinary-user product.
+  The build verifies that tailscale.com/clientupdate is absent from the final
+  CLI dependency graph.
 - No privileged updater, package-manager integration, or background Portable
   updater is provided.
 
