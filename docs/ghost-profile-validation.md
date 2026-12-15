@@ -9,6 +9,19 @@ All physical checks below used isolated test runtimes and temporary test state. 
 
 This profile is about ordinary resource efficiency, least privilege, lifecycle correctness, and host isolation. It does not attempt to conceal process/network identity, evade monitoring, or bypass provider policy.
 
+## Current owner-approved acceptance scope — 2026-12-15
+
+This section supersedes older acceptance-gap lists in this document where they conflict. The active workstream is **Ghost Profile only**.
+
+- Do not require physical ARM64 runtime execution: no ARM64 hardware is available. AMD64/ARM64 cross-build and ELF checks remain build evidence only.
+- Do not repeat SSH, Exit Node advertise/consume, or official Tailscale CLI/daemon interoperability tests. The project owner confirms these have already passed around 100 times. Re-run only if a Ghost Profile code change directly affects one of those paths or a regression is observed.
+- Do not expand this work into Altare OS-wide MagicDNS, host/Docker resolver integration, Funnel exposure, ACL changes, or host route changes.
+- Remaining Ghost Profile work is limited to footprint/idle-vs-active behavior, lifecycle and crash recovery, private state/HOME/XDG/log/cache/socket isolation, duplicate-start/lock behavior, and accurate least-privilege/profile semantics.
+- Updated-artifact execution under Altare PRoot was previously **INCONCLUSIVE** because the updated binary could not be delivered. A narrowly scoped attempt to build or otherwise run the current branch artifact there is justified; if the environment prevents it, retain the limitation rather than changing ACLs or production state.
+- PRoot wrapper RSS/PSS is invalid in the current procfs view. Never combine it with daemon PSS or claim a total runtime memory figure. Longer soak and independent memory accounting remain non-blocking evidence improvements, not permission to repeat already-recorded tests without a specific reason.
+
+All future test executions must be recorded individually in issue #38 under the append-only anti-duplication ledger.
+
 ## Physical runtime identity
 
 The active-load tests in this document ran against the following already-enrolled isolated test nodes. These are exact test artifacts, not claims about the newest PR build artifacts.
@@ -86,12 +99,15 @@ The daemon's observed PSS rose by about 3.7 MiB across the three small rounds an
 | Altare inotify | Kernel UID 988's host-wide `max_user_instances=128` quota is nearly/fully consumed; bounded diagnostic script added. Upstream watcher failure is best-effort and does not affect DNS forwarding. #45 resolved/documented; external host holders remain unobservable. |
 | ARM64 | Both profile artifacts cross-built and ELF-checked; ARM64 runtime execution was not performed on these AMD64 hosts. |
 
-## Remaining acceptance gaps
+## Remaining Ghost Profile evidence gaps
 
-- Run a longer, repeated idle/active soak and establish a resource budget only after accounting variance is understood, especially for PRoot wrapper RSS/PSS.
-- Obtain an independent, attributable memory measurement for the Altare wrapper (the current PRoot procfs value is invalid; container-wide cgroup usage is shared).
-- Execute the runtime compatibility/lifecycle matrix on actual ARM64 hardware or an appropriate ARM64 runtime environment; current evidence is cross-build/ELF validation only.
-- Keep policy-limited Serve reachability, ordinary Altare OS MagicDNS, and Funnel exposure classified as INCONCLUSIVE / NOT RUN rather than marking them PASS.
+These are the only remaining items to track for this workstream; do not treat older compatibility, DNS, ARM64, Serve/Funnel, or ACL notes elsewhere in this historical matrix as active Ghost Profile gates.
+
+- Updated single-user artifact execution under Altare PRoot: previously INCONCLUSIVE because the updated artifact was not delivered. A current-branch build/run attempt is being pursued without changing production or tailnet policy.
+- Longer idle/active soak and independent, attributable Altare wrapper memory accounting. The existing PRoot wrapper RSS/PSS value is invalid; daemon-only memory observations remain valid only for the daemon process.
+- Keep the peercred (distinct kernel peer UID) and single-user (same-UID shared LocalAPI administrative capability) security contracts explicit. Do not describe the single-user profile as multi-user authorization or weaken peercred checks for convenience.
+
+Already-recorded physical SSH, Exit Node, and official CLI interoperability results are accepted as baseline and are not to be repeated absent a directly relevant code change or observed regression.
 
 The existing v0.2.0 baseline remains unchanged. This matrix does not authorize production rollout, release publication, tailnet policy changes, public exposure, or production restarts.
 
