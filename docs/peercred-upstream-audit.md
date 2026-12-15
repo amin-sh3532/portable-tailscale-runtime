@@ -231,3 +231,12 @@ No production Tailscale service, host resolver file, ACL, sysctl, route, or pers
 - From Altare, the same endpoint through SOCKS5 failed with SOCKS code 1 and HTTP proxy timed out. The existing tailnet policy blocks the reverse true-vale-to-Altare TCP/443 path; this Serve-port cross-node check is therefore policy-limited/inconclusive. No ACL/policy changes were attempted.
 - Cleanup completed: `tailscale serve reset`, temporary HTTP server stopped, and temp directory removed; `serve status` returned `No serve config` afterward.
 - Funnel was not enabled because it would expose the test service publicly; no public exposure was authorized or performed.
+
+
+### Altare MagicDNS follow-up: CLI peer-map lookup and local DNS listener feasibility — 2026-12-15
+
+- On the isolated Altare PRoot node (`pt-e2e-altare-20261214`, Tailscale 1.106.5), `tailscale status --json` lists the online true-vale peer as `pt-e2e-tv-20261214.tail57d500.ts.net.` (`100.127.8.123`).
+- `tailscale ping pt-e2e-tv-20261214` succeeds via DERP(ams), as does `tailscale ping pt-e2e-tv-20261214.tail57d500.ts.net.`. The CLI resolves these from its LocalAPI peer list; exact-FQDN matching requires the trailing dot. Without the trailing dot, the CLI falls through to the ordinary OS resolver.
+- `getent ahostsv4` for the FQDN still fails. `/etc/resolv.conf` remains Docker's `127.0.0.11`; `100.100.100.100` routes via `172.18.0.1`, not through the userspace Tailscale engine, and an explicit query to quad-100 did not return the peer record.
+- Temporary UDP and TCP bind probes to `127.0.0.1:53` both pass under the Altare PRoot process credentials. This establishes that a local DNS listener can bind port 53, but ordinary libc lookups continue to use Docker's `127.0.0.11` stub. A loopback listener alone therefore does not integrate with applications unless their resolver configuration is changed or another supported interception path exists.
+- No resolver file, Docker/host DNS, route, ACL, or production state was changed. No DNS bridge was implemented: the daemon's internal resolver access path and a safe way to direct ordinary applications to a local listener remain unproven.
