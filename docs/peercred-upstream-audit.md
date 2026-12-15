@@ -294,3 +294,13 @@ A build-tagged test (`portable_embed`) additionally loads the real embedded `tai
 - AMD64 and ARM64 daemon build metadata both report `github.com/pkg/sftp v1.13.13`. The four portable artifacts (AMD64/ARM64 × peercred/single-user) built successfully; SHA256SUMS verification passed. AMD64 CLI smoke tests passed. ARM64 remains cross-built/metadata-checked, not executed on this host.
 
 The published v0.2.0 artifact remains immutable. These changes are unreleased and live only on the PR branch.
+
+
+### Altare inotify quota final confirmation — 2026-12-15
+
+- Added `scripts/probe-inotify-prroot.sh`, a read-only bounded diagnostic (20 serial init/close probes and at most two simultaneous instances) that records kernel UID, UID map, `RLIMIT_NOFILE`, inotify sysctls, visible holders, DNS status, and optional direct/proxy DNS checks. It was run on both Altare and True Vale.
+- Altare PRoot reports `id` UID 0 (and `runuser -u nobody` reports 65534), but `/proc/PID/status` shows kernel UID 988 for both. With `max_user_instances=128`, Altare probes varied from one available concurrent slot to none; the final script run had 20/20 serial failures and 0/2 simultaneous opens, all `EMFILE`. Only PID 108 (`tail -f /dev/null`) held a visible inotify FD; the daemon itself had none. Other quota consumers cannot be enumerated from the PRoot PID namespace.
+- True Vale's isolated process with kernel UID 999 and the same max of 128 opened two simultaneous instances via the script (and 16 in a separate bounded probe); its OS resolver resolved Altare MagicDNS. This is a cross-host comparison, not a same-host controlled experiment.
+- Source audit remains decisive for semantics: `feature/linuxdnsfight.watchFile` watches the directory containing `resolv.conf` for external edits; `directManager.runFileWatcher` treats setup failure as best-effort and returns after logging. It does not select a different DNS manager, change resolver selection, or disable forwarding.
+- On Altare, direct public DNS through Docker and SOCKS5/HTTP proxy remote-DNS both returned HTTP 200; OS MagicDNS lookup still fails due the separate Docker/PRoot resolver integration limitation tracked in #49. The inotify failure does not cause the proxy DNS failure from #48 or the OS MagicDNS issue #49.
+- No host sysctl, UID, resolver file, ACL, production service, or published artifact was changed. #45 is resolved as a reproduced and documented host UID quota constraint; exact external quota holders remain unobservable from this environment.

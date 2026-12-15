@@ -83,7 +83,7 @@ The daemon's observed PSS rose by about 3.7 MiB across the three small rounds an
 | SSH | Outbound and Altare single-user inbound Tailscale SSH passed in the isolated tests. Peercred inbound root switching and same-UID policy path have separate limitations tracked in #46; do not generalize this to every SSH target. |
 | Serve | True Vale local Serve configuration plus loopback upstream returned HTTP 200 through its SOCKS5 path. Cross-node Serve access from Altare is policy-limited/inconclusive; no ACL changes were made. |
 | Funnel | Not exercised. Enabling it would publicly expose the temporary test service and was not authorized. |
-| Altare inotify | Intermittent `inotify_init1: EMFILE` reproduced despite high `RLIMIT_NOFILE`; tracked in #45. Later raw probes sometimes passed. No host quota/sysctl was changed. |
+| Altare inotify | Kernel UID 988's host-wide `max_user_instances=128` quota is nearly/fully consumed; bounded diagnostic script added. Upstream watcher failure is best-effort and does not affect DNS forwarding. #45 resolved/documented; external host holders remain unobservable. |
 | ARM64 | Both profile artifacts cross-built and ELF-checked; ARM64 runtime execution was not performed on these AMD64 hosts. |
 
 ## Remaining acceptance gaps
@@ -164,3 +164,53 @@ The latest artifact (`e418a0a1...`) also fixes a subtle re-exec edge: after pinn
 A physical no-`--state-dir` test on the final artifact injected `HOME=/var/lib/portable-ts`, host XDG paths, and `TS_LOGS_DIR=/var/log/host`. The supervisor retained the caller's HOME and host XDG values while `PORTABLE_TS_STATE_DIR` resolved to `/tmp/ghost-default-final-test/xdg-root/portable-ts`; daemon HOME/STATE_DIRECTORY/TS_LOGS_DIR all matched that private path. Private config/data/cache/runtime/xdg-state directories were mode `0700`; the un-enrolled throwaway daemon reached the expected `NeedsLogin` state, graceful shutdown removed its socket, and the entire throwaway directory was deleted. The latest artifact was then started on the enrolled True Vale test state: CLI reported `Running` with 15 peers and SOCKS5 egress `67.213.121.191`; another duplicate-start probe was rejected in 17 ms with preferences unchanged. A separate relative-state-path probe passed as well: `PORTABLE_TS_STATE_DIR=relative-state` resolved to the absolute `/tmp/ghost-relative-state-test/relative-state` across re-exec, daemon HOME/STATE_DIRECTORY/TS_LOGS_DIR matched it, the throwaway node reached `NeedsLogin`, and graceful shutdown plus directory cleanup passed. On the final artifact, an additional hostile-environment physical check showed the supervisor retained the caller's `HOME=/var/lib/portable-ts` and host XDG values, while the daemon received only the private runtime HOME/STATE_DIRECTORY/TS_LOGS_DIR under `/tmp/ghost-env-home-test/state`; private directories were `0700`, the throwaway daemon reached `NeedsLogin`, and cleanup passed. The final enrolled runtime (PIDs 91970/91980) passed a duplicate-start attempt in 20 ms with its full preferences unchanged and remained `Running` with 15 peers.
 
 A temporary tailnet-only Serve endpoint was used while exploring an artifact transfer path, then reset. Final `serve status` was `{}` and `funnel status` reported `No serve config`; no Funnel/public endpoint was enabled. The local HTTP server was stopped. No production services/state, ACLs, host DNS/routes, or published `v0.2.0` artifacts were changed.
+
+## Altare PRoot inotify quota investigation — 2026-12-15
+
+### Repeatable, bounded diagnostic
+
+Added [`scripts/probe-inotify-prroot.sh`](../scripts/probe-inotify-prroot.sh). It is read-only and intentionally bounded: 20 serial `inotify_init1` calls (closing each immediately), then at most two simultaneous instances. It reports both the process-visible UID and kernel `/proc` UID, UID map, `RLIMIT_NOFILE`, inotify sysctls, visible inotify FDs, Tailscale DNS status, direct resolver behavior, and optional SOCKS5/HTTP proxy hostname tests. It does not change sysctls, resolver files, ACLs, or daemon settings and does not attempt to exhaust the quota.
+
+Example on Altare:
+
+```sh
+TS_CLI=/tmp/portable-ts-physical-altare/state/bin/1.106.5/amd64/tailscale \
+TS_SOCKET=/tmp/portable-ts-physical-altare/run/tailscaled.sock \
+SOCKS5_PROXY=127.0.0.1:10555 \
+TS_HTTP_PROXY=http://127.0.0.1:10556 \
+MAGICDNS_FQDN=pt-e2e-tv-20261214.tail57d500.ts.net \
+scripts/probe-inotify-prroot.sh
+```
+
+### Effective quota boundary
+
+Altare's PRoot process identity is virtualized: `id` inside PRoot reports UID 0, and `runuser -u nobody` reports UID 65534, but `/proc/PID/status` reports kernel UID 988 for both. The UID map is identity-mapped, and all observed processes (including `tailscaled`) have kernel UID:GID `988:988`. This is the identity against which the host kernel's per-real-UID inotify instance quota is charged.
+
+Observed on Altare:
+
+- `fs.inotify.max_user_instances=128`; `max_user_watches=1048576`; `max_queued_events=16384`.
+- `RLIMIT_NOFILE=1073741816`; the daemon had 22 open FDs, so process FD exhaustion does not explain `EMFILE`.
+- Only one inotify FD was visible in the container PID namespace, held by PID 108 (`tail -f /dev/null`); no inotify FD was visible in `tailscaled`.
+- A bounded probe first found 20/20 serial opens successful, but only one simultaneous open available (the second returned errno 24 / `EMFILE`). A later repeat found 0/20 serial opens and 0 simultaneous opens available. This fluctuation is consistent with other host processes using the same kernel UID quota outside the container's visible PID namespace.
+- `runuser -u nobody` still had kernel UID 988 and hit the same `EMFILE`; changing the PRoot-visible UID does not obtain a separate host quota.
+
+The evidence identifies the effective boundary as the host-wide per-kernel-UID `max_user_instances` quota for UID 988, nearly or fully consumed by instances not visible from this PRoot PID namespace (or by concurrent host-side consumers). The exact external holder list cannot be enumerated from inside Altare; no claim is made about which provider processes own them.
+
+As a comparison, True Vale's isolated test process running as kernel UID 999 (same configured `max_user_instances=128`) opened 16 simultaneous inotify instances successfully; the repeatable script opened two, and 15 inotify FDs were visible in its namespace. This is a cross-host comparison, not a same-host controlled experiment.
+
+### DNS impact with the quota exhausted
+
+On Altare, the daemon continued running. Source audit of pinned Tailscale 1.106.5 shows `feature/linuxdnsfight.watchFile` uses inotify only to watch the directory containing `resolv.conf` for external edits; `directManager.runFileWatcher` logs watcher setup failure and returns best-effort. It does not select `dns.noopManager`, change resolver selection, or disable DNS forwarding. Separately, `tailscale dns status` reported Tailscale DNS and MagicDNS enabled but no configured resolvers; the platform's system DNS configuration could not be read, and `/etc/resolv.conf` remained Docker's `127.0.0.11` stub. That OS MagicDNS limitation is tracked independently in #49.
+
+- Direct OS lookup of public `example.com` succeeded through the Docker resolver.
+- Direct OS lookup of the True Vale MagicDNS FQDN failed.
+- SOCKS5 remote-DNS and HTTP-proxy hostname requests for both `api.ipify.org` and `example.com` returned HTTP 200.
+- On True Vale, where inotify instances were available, `/etc/resolv.conf` pointed to `100.100.100.100` and the OS resolver successfully resolved Altare's MagicDNS FQDN.
+
+Therefore, the inotify quota failure does not break proxy-side public hostname resolution or change the DNS manager. Its direct functional limitation is that the watcher cannot observe external edits to `resolv.conf` while no inotify instance is available. The observed OS MagicDNS failure is the separate Docker/PRoot resolver integration issue #49, not a consequence of this watcher failure. Public DNS through Docker and SOCKS5/HTTP proxy remote-DNS continue to work.
+
+### Resolution and safety boundary
+
+No wrapper workaround can create a separate kernel UID quota from inside PRoot when all apparent users map to host UID 988. Do not silently raise host-wide sysctls, kill unrelated host processes, or weaken isolation. A durable provider-side remedy would require allocating a distinct host UID with available inotify capacity or an explicit host quota adjustment; neither was attempted. Upstream `directManager.runFileWatcher` already handles watcher initialization failure as best-effort without aborting daemon startup. The bounded diagnostic script makes the quota condition reproducible; the external process holders remain outside Altare's visible PID namespace. Issue #45 is resolved as an identified/documented host-environment constraint; no portable-ts code change is required.
+
+No production service/state, host resolver file, sysctl, tailnet ACL, or published artifact was changed during this investigation.
