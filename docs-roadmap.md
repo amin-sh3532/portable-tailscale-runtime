@@ -1,8 +1,11 @@
 # Engineering Status
 
-## Stable line: 0.2.0
+## Release status
 
-The 0.2.0 stable line packages the official Tailscale `v1.106.5` daemon and CLI in a portable Linux launcher.
+- Last published Portable release: `v0.2.0`, embedding upstream Tailscale `v1.106.5`.
+- Next Stable release: `v0.3.0-ts1.106.6` (Portable Runtime `0.3.0`, upstream Tailscale `1.106.6`). The tag and GitHub Release have not yet been created or published.
+
+The next Stable release packages the official Tailscale `v1.106.6` daemon and CLI in a portable Linux launcher under the independent Portable Runtime version `0.3.0`.
 
 ### Architecture
 

@@ -26,7 +26,7 @@ import (
 )
 
 var version = "dev"
-var upstreamVersion = "1.106.5"
+var upstreamVersion = "1.106.6"
 var buildProfile = "unbundled"
 
 const (

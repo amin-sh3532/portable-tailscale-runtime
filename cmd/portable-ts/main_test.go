@@ -20,8 +20,8 @@ import (
 )
 
 func TestFormatVersionLineIncludesBuildProfile(t *testing.T) {
-	got := formatVersionLine("v0.3.0", "1.106.5", "peercred")
-	want := "portable-ts v0.3.0 (Tailscale 1.106.5; profile=peercred)"
+	got := formatVersionLine("v0.3.0-ts1.106.6", "1.106.6", "peercred")
+	want := "portable-ts v0.3.0-ts1.106.6 (Tailscale 1.106.6; profile=peercred)"
 	if got != want {
 		t.Fatalf("formatVersionLine() = %q, want %q", got, want)
 	}
@@ -588,7 +588,7 @@ func TestPersistentStatePathIsVersionIndependent(t *testing.T) {
 		t.Fatalf("persistentStatePath() = %q, want %q", statePath, want)
 	}
 	oldBinaryDir := embeddedBinaryDir(stateDir, "1.106.5", "amd64")
-	newBinaryDir := embeddedBinaryDir(stateDir, "1.107.0", "amd64")
+	newBinaryDir := embeddedBinaryDir(stateDir, "1.106.6", "amd64")
 	if oldBinaryDir == newBinaryDir {
 		t.Fatal("embedded binary directory must change with the upstream version")
 	}

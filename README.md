@@ -46,10 +46,10 @@ go vet ./...
 go vet -tags ts_omit_unixsocketidentity ./...
 go vet -tags ts_omit_clientupdate,ts_omit_flashappliance ./...
 go vet -tags ts_omit_unixsocketidentity,ts_omit_clientupdate,ts_omit_flashappliance ./...
-VERSION=v0.2.0 TAILSCALE_VERSION=v1.106.5 scripts/build-linux.sh
+VERSION=v0.3.0-ts1.106.6 TAILSCALE_VERSION=v1.106.6 scripts/build-linux.sh
 ```
 
-For production releases, push a stable `vX.Y.Z` tag. The stable-release workflow rebuilds, verifies, and attaches both build profiles for both architectures, checksums, and license notices to the GitHub Release. Prerelease tags containing a hyphen are not published by that workflow.
+For production releases, use `v<portable-version>-ts<tailscale-version>` (for example `v0.3.0-ts1.106.6`). The product version is independent; the workflow extracts the embedded Tailscale version from the tag and verifies it against `go.mod` before building. A tag in this project format is published as a Stable GitHub Release (`prerelease: false`) even though the hyphenated tag is syntactically a SemVer prerelease identifier. The workflow rebuilds, verifies, and attaches both profiles for both architectures, checksums, and license notices.
 
 The build script compiles upstream tailscaled and tailscale for each target, embeds them into portable-ts, and emits two profiles for each architecture:
 - dist/portable-ts-linux-amd64 and dist/portable-ts-linux-arm64 — single-user compatibility profile.
@@ -157,6 +157,6 @@ Run go test ./... and go vet ./....
 
 The portable wrapper is intentionally small. Networking, SSH protocol, ACL enforcement, Funnel, Serve, and the other supported Tailscale features remain upstream implementations rather than reimplementations in this repository. See [CHANGELOG.md](CHANGELOG.md) for release history and validation notes.
 
-The pinned Tailscale 1.106.5 PeerAPI DNS fallback is applied reproducibly to the Go module cache by `scripts/patch-tailscale-peerapi-dns.sh`; `scripts/build-linux.sh` runs this patch before building the embedded daemon. CI runs the same patch step before tests and builds. The patch fails closed if the expected upstream source block changes.
+The pinned Tailscale 1.106.6 PeerAPI DNS fallback is applied reproducibly to the Go module cache by `scripts/patch-tailscale-peerapi-dns.sh`; `scripts/build-linux.sh` runs this patch before building the embedded daemon. CI runs the same patch step before tests and builds. The patch fails closed if the expected upstream source block changes.
 
 Altare application-DNS verification: an application using SOCKS5 remote-DNS mode (socks5h / --socks5-hostname) successfully resolved a tailnet MagicDNS hostname and reached the peer's Tailscale SSH endpoint. Applications that need MagicDNS can use SOCKS5h. The container's ordinary OS resolver remains separate and may still return public ts.net edge addresses because no-TUN mode does not install MagicDNS into the host/container resolver.
