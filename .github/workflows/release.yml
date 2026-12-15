@@ -35,7 +35,7 @@ jobs:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           MODULE_VERSION="$(go list -m -f '{{.Version}}' tailscale.com)"
-          EXPECTED_TAG="v${MODULE_VERSION}"
+          EXPECTED_TAG="${MODULE_VERSION}"
           if [[ "$RELEASE_TAG" != "$EXPECTED_TAG" ]]; then
             echo "Release tag $RELEASE_TAG must match embedded upstream version $EXPECTED_TAG" >&2
             exit 1
