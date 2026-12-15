@@ -94,3 +94,7 @@ The daemon's observed PSS rose by about 3.7 MiB across the three small rounds an
 - Keep policy-limited Serve reachability, ordinary Altare OS MagicDNS, and Funnel exposure classified as INCONCLUSIVE / NOT RUN rather than marking them PASS.
 
 The existing v0.2.0 baseline remains unchanged. This matrix does not authorize production rollout, release publication, tailnet policy changes, public exposure, or production restarts.
+
+## Post-workload health check
+
+After the active and idle samples, the official embedded CLI reported `BackendState=Running` and 15 peers for both isolated nodes. A final SOCKS5 HTTPS request to `api.ipify.org` succeeded on both; each returned the selected True Vale Exit Node egress IP `67.213.121.191`. Both test runtimes remained online. This check did not alter either runtime's configuration.
