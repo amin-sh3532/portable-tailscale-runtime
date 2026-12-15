@@ -1067,6 +1067,9 @@ func showTags() error {
 }
 
 func runCLI(args []string) error {
+	if isUpstreamUpdateCommand(args) {
+		return errors.New("tailscale update is disabled in Portable mode; install a verified Portable release using the procedure in docs/portable-updates.md")
+	}
 	state := defaultStateDir()
 	p, e := extractBinaries(state)
 	if e != nil {
@@ -1078,6 +1081,28 @@ func runCLI(args []string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+// isUpstreamUpdateCommand detects the CLI subcommand after supported global
+// flags. Portable releases are updated as a whole; the upstream updater must
+// never target host packages, extracted payloads, or unrelated service units.
+func isUpstreamUpdateCommand(args []string) bool {
+	for i := 0; i < len(args); {
+		arg := args[i]
+		if arg == "--" {
+			return i+1 < len(args) && args[i+1] == "update"
+		}
+		if !strings.HasPrefix(arg, "-") {
+			return arg == "update"
+		}
+		switch arg {
+		case "--socket", "--timeout":
+			i += 2
+		default:
+			i++
+		}
+	}
+	return false
 }
 
 func setEnv(env []string, key, value string) []string {

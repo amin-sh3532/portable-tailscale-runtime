@@ -27,6 +27,76 @@ func TestFormatVersionLineIncludesBuildProfile(t *testing.T) {
 	}
 }
 
+func TestIsUpstreamUpdateCommand(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{name: "plain update", args: []string{"update"}, want: true},
+		{name: "socket equals before update", args: []string{"--socket=/tmp/ts.sock", "update"}, want: true},
+		{name: "socket value before update", args: []string{"--socket", "/tmp/ts.sock", "update"}, want: true},
+		{name: "timeout before update", args: []string{"--timeout", "10s", "update"}, want: true},
+		{name: "flags terminator before update", args: []string{"--", "update"}, want: true},
+		{name: "status command", args: []string{"status"}, want: false},
+		{name: "auto update preference", args: []string{"set", "--auto-update=false"}, want: false},
+		{name: "argument named update after command", args: []string{"status", "update"}, want: false},
+		{name: "empty", args: nil, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isUpstreamUpdateCommand(tt.args); got != tt.want {
+				t.Fatalf("isUpstreamUpdateCommand(%q) = %v, want %v", tt.args, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunCLIRejectsUpdateBeforeTouchingState(t *testing.T) {
+	for _, scenario := range []struct {
+		name      string
+		fakeTools bool
+	}{
+		{name: "host package and service tools available", fakeTools: true},
+		{name: "no host package manager or service tools", fakeTools: false},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stateDir := filepath.Join(dir, "must-not-be-created")
+			marker := filepath.Join(dir, "host-tool-invoked")
+			t.Setenv("PORTABLE_TS_STATE_DIR", stateDir)
+
+			if scenario.fakeTools {
+				binDir := filepath.Join(dir, "bin")
+				if err := os.Mkdir(binDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				for _, tool := range []string{"apt-get", "systemctl", "service"} {
+					script := "#!/bin/sh\nprintf '%s\\n' " + tool + " >> " + marker + "\n"
+					if err := os.WriteFile(filepath.Join(binDir, tool), []byte(script), 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Setenv("PATH", binDir)
+			} else {
+				t.Setenv("PATH", "")
+			}
+
+			err := runCLI([]string{"update"})
+			if err == nil || !strings.Contains(err.Error(), "disabled in Portable mode") ||
+				!strings.Contains(err.Error(), "docs/portable-updates.md") {
+				t.Fatalf("runCLI(update) error = %v, want clear Portable-mode rejection", err)
+			}
+			if _, statErr := os.Stat(stateDir); !os.IsNotExist(statErr) {
+				t.Fatalf("update rejection touched/extracted runtime state: stat err = %v", statErr)
+			}
+			if _, markerErr := os.Stat(marker); !os.IsNotExist(markerErr) {
+				t.Fatalf("upstream host package/service tool was invoked: stat err = %v", markerErr)
+			}
+		})
+	}
+}
+
 func TestChildCommandsUseParentDeathSignal(t *testing.T) {
 	commands := []*exec.Cmd{
 		newChildCommand("/bin/true"),

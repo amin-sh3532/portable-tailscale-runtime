@@ -17,10 +17,12 @@ rm -f dist/portable-ts-linux-* dist/SHA256SUMS
 trap 'rm -f "$ASSET_DIR/tailscaled" "$ASSET_DIR/tailscale"' EXIT
 for ARCH in amd64 arm64; do
   for PROFILE in single-user peercred; do
-    UPSTREAM_TAGS=()
-    EMBED_TAGS="portable_embed"
+    # Portable has no updater. Omit the upstream client-update feature from
+    # both embedded programs and the wrapper build for every profile.
+    UPSTREAM_TAGS=(-tags ts_omit_clientupdate)
+    EMBED_TAGS="portable_embed,ts_omit_clientupdate"
     if [[ "$PROFILE" == "single-user" ]]; then
-      UPSTREAM_TAGS=(-tags ts_omit_unixsocketidentity)
+      UPSTREAM_TAGS=(-tags ts_omit_clientupdate,ts_omit_unixsocketidentity)
       EMBED_TAGS+=",ts_omit_unixsocketidentity"
     fi
 

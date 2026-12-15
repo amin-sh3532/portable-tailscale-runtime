@@ -12,7 +12,7 @@ The runtime embeds the real upstream tailscaled and tailscale programs built fro
 - Official userspace networking: no TUN device and no host-route changes.
 - Independent node identity, state directory, and LocalAPI socket.
 - Interactive browser login or optional auth-key enrollment.
-- Full upstream CLI passthrough: status, ip, ssh, set, funnel, serve, exit-node, ping, netcheck, and other commands in the pinned release.
+- Upstream CLI passthrough for supported LocalAPI commands: status, ip, ssh, set, funnel, serve, exit-node, ping, netcheck, and others. The upstream updater is deliberately disabled in Portable mode.
 - Tailscale SSH and SSH policy enforcement performed by the official daemon on the destination node.
 - Node tags are supplied by the control plane and visible through official status APIs. This project does not hardcode or assign tag names.
 - Optional localhost SOCKS5 and HTTP proxies, disabled by default to avoid port conflicts.
@@ -28,6 +28,8 @@ State and extracted executables are stored under the configured state directory,
 
 Ghost Profile physical validation, exact test artifact hashes, resource samples, and compatibility boundaries are recorded in [docs/ghost-profile-validation.md](docs/ghost-profile-validation.md).
 
+Portable updates are delivered as complete, verified Portable release artifacts—not through portable-ts update or Tailscale's background updater. See [docs/portable-updates.md](docs/portable-updates.md).
+
 ## Build
 
 Requires Go 1.27.4 or newer and network access to download the pinned upstream dependencies.
@@ -38,8 +40,12 @@ Run the validation suite and build both Linux architectures:
 go test ./...
 go test -race ./...
 go test -tags ts_omit_unixsocketidentity ./...
+go test -tags ts_omit_clientupdate ./...
+go test -tags ts_omit_unixsocketidentity,ts_omit_clientupdate ./...
 go vet ./...
 go vet -tags ts_omit_unixsocketidentity ./...
+go vet -tags ts_omit_clientupdate ./...
+go vet -tags ts_omit_unixsocketidentity,ts_omit_clientupdate ./...
 VERSION=v0.2.0 TAILSCALE_VERSION=v1.106.5 scripts/build-linux.sh
 ```
 
