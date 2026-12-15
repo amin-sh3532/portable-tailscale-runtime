@@ -121,6 +121,12 @@ This profile does not create a host Tailscale network interface or install Tails
 
 SOCKS5 DNS modes must be distinguished: `socks5` resolves names on the client before sending traffic through the proxy, while `socks5h`/`--socks5-hostname` asks the proxy-side resolver to resolve them. In restricted userspace deployments, remote DNS can fail when the exit node has no upstream resolvers (for example, when another Tailscale daemon owns the host resolver). Verify the selected exit node's DNS path separately; do not treat successful SOCKS5 IP traffic as proof that remote DNS works.
 
+### Optional PeerAPI public-DNS fallback
+
+On Linux, an Exit Node runtime can be started with `--peerapi-dns-resolvers=1.1.1.1,1.0.0.1` to provide an explicit per-runtime upstream for public DNS queries received through PeerAPI. Accepts one to four comma-separated IPv4 or IPv6 address literals; DNS port 53 is used. The option is disabled by default.
+
+The fallback is used only when the daemon's system stub resolver points back to Tailscale (`100.100.100.100` / its IPv6 service address), and the queried name has no matching configured tailnet DNS route. A configured global resolver or matching split-DNS route always takes precedence, including intentionally resolver-less routes. If the system resolver points to another address, upstream behavior is unchanged. The option does not edit `/etc/resolv.conf`, host DNS, tailnet-wide DNS settings, or routes. Do not configure Tailscale's own service IP as an upstream.
+
 The no-TUN boundary also applies to inbound packets for the node's Tailscale IP: they are not automatically delivered to the container's ordinary host network stack. In Altare proot, peer-to-node ICMP ping timed out while Tailscale TSMP and PeerAPI probes succeeded. Direct UDP is network-dependent: an earlier test established a direct WireGuard path, while a later retest remained on DERP even though both peers reported UDP=true. Treat CLI-level connectivity, PeerAPI/TSMP, host DNS, host-stack ICMP, and direct-vs-DERP path as separate capabilities. Some kernel-mode features and host DNS integration are not available in this portable profile.
 
 Exit-node advertisement and selection are handled by the official Tailscale daemon. Because this profile has no TUN and does not install host routes, selecting an exit node does not redirect ordinary host traffic. Applications can use the optional SOCKS5/HTTP proxy instead. In the Altare test, SOCKS5 traffic selected `true-vale` as its exit node and exited with `true-vale`'s public IP (`67.213.121.191`), while ordinary host traffic continued to exit directly through Altare (`88.211.218.115`).
@@ -142,5 +148,7 @@ The service uses a separate LocalAPI socket and state file; it does not connect 
 Run go test ./... and go vet ./....
 
 The portable wrapper is intentionally small. Networking, SSH protocol, ACL enforcement, Funnel, Serve, and the other supported Tailscale features remain upstream implementations rather than reimplementations in this repository. See [CHANGELOG.md](CHANGELOG.md) for release history and validation notes.
+
+The pinned Tailscale 1.106.5 PeerAPI DNS fallback is applied reproducibly to the Go module cache by `scripts/patch-tailscale-peerapi-dns.sh`; `scripts/build-linux.sh` runs this patch before building the embedded daemon. CI runs the same patch step before tests and builds. The patch fails closed if the expected upstream source block changes.
 
 Altare application-DNS verification: an application using SOCKS5 remote-DNS mode (socks5h / --socks5-hostname) successfully resolved a tailnet MagicDNS hostname and reached the peer's Tailscale SSH endpoint. Applications that need MagicDNS can use SOCKS5h. The container's ordinary OS resolver remains separate and may still return public ts.net edge addresses because no-TUN mode does not install MagicDNS into the host/container resolver.

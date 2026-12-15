@@ -2,6 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+scripts/patch-tailscale-peerapi-dns.sh
 VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}"
 TAILSCALE_VERSION="${TAILSCALE_VERSION:-v1.106.5}"
 TAILSCALE_MOD_VERSION="${TAILSCALE_VERSION#v}"

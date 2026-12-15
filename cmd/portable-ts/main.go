@@ -11,6 +11,7 @@ import (
 	"github.com/amin-sh3532/portable-tailscale-runtime/internal/embedded"
 	"io"
 	"log"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -20,6 +21,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"tailscale.com/net/tsaddr"
 )
 
 var version = "dev"
@@ -34,6 +37,7 @@ const (
 type runtimeConfig struct {
 	hostname, stateDir, socketPath, authKey, loginServer, socks5Server, httpProxy string
 	operatorUser                                                                  string
+	peerAPIDNSResolvers                                                           []netip.Addr
 	operatorUserSet                                                               bool
 	verbose                                                                       int
 	noLogsNoSupport                                                               bool
@@ -102,6 +106,7 @@ Runtime flags:
   --verbose N                   Upstream daemon verbosity (default 0)
   --socks5-server ADDR          Optional SOCKS5 listener (default disabled)
   --http-proxy-listen ADDR      Optional HTTP proxy listener (default disabled)
+  --peerapi-dns-resolvers IPs   Optional comma-separated fallback DNS IPs for public PeerAPI queries
   --no-logs-no-support          Disable Tailscale log uploads and support
 
 Examples:
@@ -281,6 +286,7 @@ func run(args []string) error {
 	fs.IntVar(&c.verbose, "verbose", 0, "Upstream daemon verbosity")
 	fs.StringVar(&c.socks5Server, "socks5-server", "", "Optional SOCKS5 listener")
 	fs.StringVar(&c.httpProxy, "http-proxy-listen", "", "Optional HTTP proxy listener")
+	peerAPIDNSResolvers := fs.String("peerapi-dns-resolvers", "", "Comma-separated fallback DNS resolver IPs for public PeerAPI queries")
 	fs.BoolVar(&c.noLogsNoSupport, "no-logs-no-support", false, "Disable log uploads and support")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -289,6 +295,10 @@ func run(args []string) error {
 	c.operatorUserSet = c.operatorUserSet || flagWasSet(fs, "operator")
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	c.peerAPIDNSResolvers, err = parsePeerAPIDNSResolvers(*peerAPIDNSResolvers)
+	if err != nil {
+		return fmt.Errorf("invalid --peerapi-dns-resolvers: %w", err)
 	}
 	if c.hostname == "" {
 		h, _ := os.Hostname()
@@ -325,6 +335,13 @@ func run(args []string) error {
 	scrubRuntimeEnvironment()
 	d := newChildCommand(p.tailscaled, da...)
 	d.Env = setEnv(daemonChildEnv(os.Environ()), "STATE_DIRECTORY", c.stateDir)
+	if len(c.peerAPIDNSResolvers) > 0 {
+		values := make([]string, 0, len(c.peerAPIDNSResolvers))
+		for _, ip := range c.peerAPIDNSResolvers {
+			values = append(values, ip.String())
+		}
+		d.Env = setEnv(d.Env, "TS_PEERAPI_DNS_RESOLVERS", strings.Join(values, ","))
+	}
 	d.Stdout = os.Stdout
 	d.Stderr = os.Stderr
 	d.Stdin = os.Stdin
@@ -399,6 +416,34 @@ func run(args []string) error {
 			return errors.New("tailscaled did not stop within 10 seconds")
 		}
 	}
+}
+
+// parsePeerAPIDNSResolvers validates the optional, per-runtime PeerAPI DNS fallback list.
+// Only IP literals are accepted; ports are fixed to DNS port 53.
+func parsePeerAPIDNSResolvers(raw string) ([]netip.Addr, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	if len(parts) > 4 {
+		return nil, fmt.Errorf("at most four resolver IPs are allowed")
+	}
+	seen := make(map[netip.Addr]bool, len(parts))
+	resolvers := make([]netip.Addr, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		ip, err := netip.ParseAddr(part)
+		if err != nil || !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.Zone() != "" || ip == tsaddr.TailscaleServiceIP() || ip == tsaddr.TailscaleServiceIPv6() {
+			return nil, fmt.Errorf("%q is not a usable resolver IP literal", part)
+		}
+		if seen[ip] {
+			return nil, fmt.Errorf("duplicate resolver IP %q", part)
+		}
+		seen[ip] = true
+		resolvers = append(resolvers, ip)
+	}
+	return resolvers, nil
 }
 
 // persistentStatePath deliberately does not include the embedded upstream version.

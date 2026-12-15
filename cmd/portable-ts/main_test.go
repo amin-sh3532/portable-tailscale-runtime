@@ -769,3 +769,36 @@ exec sleep 30
 		t.Fatalf("temporary auth-key file remains after cancellation (stat err=%v)", err)
 	}
 }
+
+func TestParsePeerAPIDNSResolvers(t *testing.T) {
+	got, err := parsePeerAPIDNSResolvers("1.1.1.1, 2606:4700:4700::1111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"1.1.1.1", "2606:4700:4700::1111"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i].String() != want[i] {
+			t.Errorf("resolver %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestParsePeerAPIDNSResolversRejectsUnsafeOrAmbiguousValues(t *testing.T) {
+	for _, value := range []string{"resolver.example", "1.1.1.1:53", "0.0.0.0", "224.0.0.1", "1.1.1.1,1.1.1.1", "1.1.1.1,,,,1.0.0.1", "fe80::1%eth0", "100.100.100.100", "fd7a:115c:a1e0::53"} {
+		t.Run(value, func(t *testing.T) {
+			if got, err := parsePeerAPIDNSResolvers(value); err == nil || got != nil {
+				t.Fatalf("got %v, err %v; want validation error", got, err)
+			}
+		})
+	}
+}
+
+func TestParsePeerAPIDNSResolversEmptyDisablesFeature(t *testing.T) {
+	got, err := parsePeerAPIDNSResolvers("  ")
+	if err != nil || len(got) != 0 {
+		t.Fatalf("got %v, err %v; want disabled", got, err)
+	}
+}

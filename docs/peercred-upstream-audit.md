@@ -133,7 +133,7 @@ The previous Altare proxy-DNS failure was traced to the true-vale exit node's Pe
 - The isolated true-vale exit-node process was restarted inside a private mount namespace with `/etc/resolv.conf` set to `1.1.1.1` and `1.0.0.1`. The host's real resolver file was not changed. The PeerAPI DNS endpoint then returned public A records.
 - With that test-only upstream, Altare's SOCKS5 remote-DNS and HTTP-proxy hostname requests passed for `api.ipify.org`, `example.com`, and `www.cloudflare.com` (all HTTP 200); egress was true vale (`67.213.121.191`). This also passed with the true-vale daemon running as UID 999/GID 988.
 
-A persistent production fix requires a reachable upstream resolver for the true-vale exit node (for example, tailnet DNS nameservers or a dedicated local resolver). No shared DNS settings were changed; approval is still required. Tracked in issue #48.
+The initial investigation established that a persistent fix needs a reachable upstream for public PeerAPI DNS. On 2026-12-15, Amin approved an opt-in per-runtime resolver list instead of changing tailnet-wide DNS or the host resolver. Implementation and isolated physical verification are recorded below; issue #48 remains open until PR CI/review is complete.
 
 ### Altare inotify quota remains separate
 
@@ -187,7 +187,7 @@ No production Tailscale service, host resolver file, ACL, sysctl, route, or pers
 - #47 closed after physical Sigillo environment-scrubbing E2E and passing validation.
 - #45 remains open: three further raw `inotify_init1` probes on Altare returned `EMFILE`; only one inotify FD was visible across the 36-process PID namespace, so the exact host-level quota consumer remains unknown.
 - #46 closed after investigation: upstream same-UID TailSSH works as UID 999, but the current Tailnet SSH policy maps only root and runner, so it rejects portable-ts before the daemon. A physical same-UID Tailnet retest is deferred until an explicitly approved narrow policy rule is added.
-- #48 remains open for a persistent DNS-upstream decision.
+- #48 remains open pending PR CI/review for the approved opt-in per-runtime PeerAPI DNS resolver fallback.
 
 ### Follow-up PRoot and Ghost Profile measurement — 2026-12-15
 
@@ -195,3 +195,16 @@ No production Tailscale service, host resolver file, ACL, sysctl, route, or pers
 - Restarted only the isolated Altare runtime with the same state and node identity at `--verbose=0`. It rejoined online with the same IP and retained the true-vale Exit Node selection.
 - A 10-second idle sample of wrapper plus daemon measured 96,616 KiB combined PSS (~94.35 MiB), 15 threads, 27 FDs, zero CPU tick delta, and zero `/proc/<pid>/io` read/write byte delta. The sample excludes the parent Sigillo process and the rest of the container; it is not a statistical benchmark.
 - After restart, SOCKS5 remote DNS and HTTP proxy hostname requests for three public domains all returned HTTP 200 through true vale, with egress `67.213.121.191`. Three raw inotify probes still returned `EMFILE` (errno 24), confirming that the inotify issue persists independently.
+
+
+### Optional PeerAPI resolver fallback implementation — 2026-12-15
+
+- Added `portable-ts run --peerapi-dns-resolvers=1.1.1.1,1.0.0.1`. The list accepts up to four comma-separated IPv4/IPv6 address literals, uses DNS port 53, and is disabled by default. Hostnames, ports, unspecified/multicast addresses, duplicates, scoped IPv6, and Tailscale's own service IPs are rejected.
+- The build applies a fail-closed source patch to pinned upstream Tailscale 1.106.5 `net/dns/resolver/tsdns.go`. The PeerAPI handler uses the explicit list only when the system stub resolver points back to Tailscale and no configured global or matching split-DNS route exists. `HasConfiguredRouteFor` preserves configured global routes and split-DNS routes, including resolver-less routes. When `/etc/resolv.conf` points to another resolver, upstream behavior is unchanged.
+- The wrapper passes the validated list only to its embedded `tailscaled` child as `TS_PEERAPI_DNS_RESOLVERS`; it does not inherit ambient values from the host environment. No resolver file is written or mounted by the runtime.
+- Physical E2E on 2026-12-15: restarted only the isolated true-vale peercred test runtime with its private mount namespace resolver deliberately set to `100.100.100.100` and the new explicit fallback enabled. Its mount namespace remained distinct from the host. The Altare test runtime continued selecting this true-vale node as Exit Node.
+- Altare SOCKS5 remote-DNS and HTTP-proxy hostname requests for `api.ipify.org`, `example.com`, and `www.cloudflare.com` all returned HTTP 200. Both proxy paths egressed through true vale (`67.213.121.191`), while direct Altare egress remained `88.211.218.115`. This demonstrates that hostname resolution and traffic both used the isolated true-vale Exit Node path while its system resolver pointed to Tailscale's own service IP.
+- A MagicDNS/PeerAPI hostname request also reached the true-vale PeerAPI endpoint (expected HTTP 403 `invalid peerapi request` for a generic GET), confirming that the existing tailnet-name path remained reachable. The code-level route guard preserves configured split-DNS routes.
+- Local validation: wrapper tests, `go vet`, and both profile-tag test/vet commands passed; the full upstream `tailscale.com/net/dns/resolver` package tests passed. Four Linux artifacts (AMD64/ARM64, single-user/peercred) built and passed SHA256 verification; AMD64 `version`/`doctor` smoke tests passed. ARM64 artifacts were cross-built and ELF architecture-checked, not executed on the AMD64 host.
+- The invalid self-resolver `100.100.100.100` was rejected before daemon startup. The explicit resolver environment variable was confirmed present in the test daemon. The host resolver, tailnet-wide DNS, ACLs, host routes, production services, and production state were not changed.
+- Issue #48 remains open pending PR CI and review; no release or merge has been performed.
