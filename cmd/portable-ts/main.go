@@ -296,6 +296,10 @@ func run(args []string) error {
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
 	}
+	c.stateDir, err = filepath.Abs(c.stateDir)
+	if err != nil {
+		return fmt.Errorf("resolve private state directory: %w", err)
+	}
 	c.peerAPIDNSResolvers, err = parsePeerAPIDNSResolvers(*peerAPIDNSResolvers)
 	if err != nil {
 		return fmt.Errorf("invalid --peerapi-dns-resolvers: %w", err)
@@ -307,14 +311,33 @@ func run(args []string) error {
 	if c.socketPath == "" {
 		c.socketPath = filepath.Join(c.stateDir, "tailscaled.sock")
 	}
+	c.socketPath, err = filepath.Abs(c.socketPath)
+	if err != nil {
+		return fmt.Errorf("resolve LocalAPI socket path: %w", err)
+	}
 	_ = os.Unsetenv("PORTABLE_TS_STATE_DIR")
 	_ = os.Unsetenv("PORTABLE_TS_SOCKET")
 	if err := ensurePrivateDir(c.stateDir); err != nil {
 		return fmt.Errorf("prepare private state directory: %w", err)
 	}
+	for _, name := range []string{"config", "data", "cache", "xdg-state", "runtime"} {
+		if err := ensurePrivateDir(filepath.Join(c.stateDir, name)); err != nil {
+			return fmt.Errorf("prepare private %s directory: %w", name, err)
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(c.socketPath), 0755); err != nil {
 		return err
 	}
+	stateLock, err := acquireRuntimeLock(filepath.Join(c.stateDir, "runtime.lock"))
+	if err != nil {
+		return fmt.Errorf("state directory is already in use by another portable-ts runtime: %w", err)
+	}
+	defer stateLock.Close()
+	socketLock, err := acquireRuntimeLock(c.socketPath + ".portable-ts.lock")
+	if err != nil {
+		return fmt.Errorf("LocalAPI socket is already owned by another portable-ts runtime: %w", err)
+	}
+	defer socketLock.Close()
 	p, err := extractBinaries(c.stateDir)
 	if err != nil {
 		return err
@@ -334,7 +357,7 @@ func run(args []string) error {
 	log.Printf("starting official Tailscale %s in userspace mode; state=%s socket=%s hostname=%s", upstreamVersion, c.stateDir, c.socketPath, c.hostname)
 	scrubRuntimeEnvironment()
 	d := newChildCommand(p.tailscaled, da...)
-	d.Env = setEnv(daemonChildEnv(os.Environ()), "STATE_DIRECTORY", c.stateDir)
+	d.Env = setEnv(daemonChildEnv(os.Environ(), c.stateDir), "STATE_DIRECTORY", c.stateDir)
 	if len(c.peerAPIDNSResolvers) > 0 {
 		values := make([]string, 0, len(c.peerAPIDNSResolvers))
 		for _, ip := range c.peerAPIDNSResolvers {
@@ -475,6 +498,26 @@ func extractBinaries(stateDir string) (binaryPaths, error) {
 	}
 	return binaryPaths{dp, cp}, nil
 }
+
+// acquireRuntimeLock holds an advisory lock for the lifetime of the wrapper.
+// The persistent lock file is harmless; the kernel releases the lock on exit,
+// including crashes, so stale files never block recovery.
+func acquireRuntimeLock(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 func installEmbedded(path string, data []byte) error {
 	sum := sha256.Sum256(data)
 	expected := hex.EncodeToString(sum[:])
@@ -633,11 +676,35 @@ func writeBootstrapAuthKeyFile(authKey string) (string, error) {
 	return path, nil
 }
 
+// defaultStateDirFromEnv resolves the state path before the daemon environment
+// is pinned to the private XDG locations.
+func defaultStateDirFromEnv(env []string) string {
+	if stateDir, _ := envValue(env, "PORTABLE_TS_STATE_DIR"); stateDir != "" {
+		return stateDir
+	}
+	if xdgStateHome, _ := envValue(env, "XDG_STATE_HOME"); xdgStateHome != "" {
+		return filepath.Join(xdgStateHome, "portable-ts")
+	}
+	if home, _ := envValue(env, "HOME"); home != "" {
+		return filepath.Join(home, ".local", "state", "portable-ts")
+	}
+	return filepath.Join(os.TempDir(), "portable-ts")
+}
+
 // buildRunBootstrapEnv creates the clean environment used by the re-exec. The
 // auth key is moved to a mode-0600 file; it is never copied into the new env.
 func buildRunBootstrapEnv(env []string) ([]string, string, error) {
-	filtered := daemonChildEnv(env)
-	for _, name := range []string{"PORTABLE_TS_OPERATOR", "PORTABLE_TS_STATE_DIR", "PORTABLE_TS_SOCKET"} {
+	stateDir, err := filepath.Abs(defaultStateDirFromEnv(env))
+	if err != nil {
+		return nil, "", fmt.Errorf("resolve private state directory for re-exec: %w", err)
+	}
+	// This is the supervisor's environment, not the daemon's. Preserve the
+	// caller's HOME/XDG values for CLI children (notably SSH config), while
+	// pinning the resolved runtime state path across re-exec. The daemon gets
+	// its own private HOME/XDG environment later via daemonChildEnv.
+	filtered := filteredRuntimeEnv(env, false)
+	filtered = setEnv(filtered, "PORTABLE_TS_STATE_DIR", stateDir)
+	for _, name := range []string{"PORTABLE_TS_OPERATOR", "PORTABLE_TS_SOCKET"} {
 		if value, ok := envValue(env, name); ok {
 			filtered = setEnv(filtered, name, value)
 		}
@@ -785,8 +852,27 @@ func filteredRuntimeEnv(env []string, allowSSH bool) []string {
 	return filtered
 }
 
-func daemonChildEnv(env []string) []string { return filteredRuntimeEnv(env, false) }
-func cliChildEnv(env []string) []string    { return filteredRuntimeEnv(env, true) }
+// daemonChildEnv pins every standard per-user storage location to the
+// configured private runtime directory. The supervisor may itself run with a
+// host HOME/XDG layout (including another Tailscale installation); passing
+// those values through would let the embedded daemon escape --state-dir.
+func daemonChildEnv(env []string, stateDir string) []string {
+	filtered := filteredRuntimeEnv(env, false)
+	for name, value := range map[string]string{
+		"HOME":            stateDir,
+		"XDG_CONFIG_HOME": filepath.Join(stateDir, "config"),
+		"XDG_DATA_HOME":   filepath.Join(stateDir, "data"),
+		"XDG_CACHE_HOME":  filepath.Join(stateDir, "cache"),
+		"XDG_STATE_HOME":  filepath.Join(stateDir, "xdg-state"),
+		"XDG_RUNTIME_DIR": filepath.Join(stateDir, "runtime"),
+		"TS_LOGS_DIR":     stateDir,
+	} {
+		filtered = setEnv(filtered, name, value)
+	}
+	return filtered
+}
+
+func cliChildEnv(env []string) []string { return filteredRuntimeEnv(env, true) }
 
 // scrubSensitiveEnvironment removes credential-like variables and wrapper-only
 // configuration from this process before it starts a child.

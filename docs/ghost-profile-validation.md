@@ -98,3 +98,69 @@ The existing v0.2.0 baseline remains unchanged. This matrix does not authorize p
 ## Post-workload health check
 
 After the active and idle samples, the official embedded CLI reported `BackendState=Running` and 15 peers for both isolated nodes. A final SOCKS5 HTTPS request to `api.ipify.org` succeeded on both; each returned the selected True Vale Exit Node egress IP `67.213.121.191`. Both test runtimes remained online. This check did not alter either runtime's configuration.
+
+## Host-environment isolation and lifecycle hardening — 2026-12-15
+
+### Private daemon environment
+
+The physical inspection found that the isolated True Vale wrapper inherited the host service's `HOME=/var/lib/portable-ts`. The production service (PID 88) owned and held its own files there; the isolated test daemon's open log FDs were under its explicit `/tmp/portable-ts-physical-tv/state` directory. No production files were modified. Nevertheless, inheriting a host HOME/XDG layout was an unnecessary escape path if an upstream component ever fell back to user-directory storage.
+
+The wrapper now constructs a dedicated daemon environment from the selected `--state-dir`:
+
+- `HOME` and `TS_LOGS_DIR` point to the selected private state directory.
+- `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`, and `XDG_RUNTIME_DIR` point to private subdirectories under that state directory.
+- Those directories are created with mode `0700`; host-provided XDG and log-directory values are overridden for the daemon. The interactive CLI child retains the invoking user's HOME so normal SSH client configuration remains available.
+- `STATE_DIRECTORY` continues to point to the same selected state directory.
+
+The unit test injects hostile host paths (`/host/config`, `/host/data`, `/host/cache`, `/host/state`, `/run/user/1000`, `/var/log/host`) and verifies none reach the daemon environment. Physical True Vale verification on the updated peercred artifact showed `HOME`, `STATE_DIRECTORY`, and `TS_LOGS_DIR` all equal `/tmp/portable-ts-physical-tv/state`; all five private XDG directories existed as `0700 portable-ts:portable-ts`. The production service's `/var/lib/portable-ts/state` log files remained held by PID 88, and the isolated daemon did not open them.
+
+### Runtime ownership locks
+
+A real duplicate-start probe against the previous build exposed a race: a second wrapper could see the first daemon's already-existing socket, mistakenly treat it as its own readiness signal, and apply its requested hostname/operator settings to the first daemon before its own child failed with `address already in use`. The probe changed only the isolated test node's hostname; it was immediately restored. No production node was affected.
+
+The wrapper now takes two non-blocking advisory `flock` locks before extracting binaries or starting `tailscaled`:
+
+- `state-dir/runtime.lock` prevents concurrent wrappers from sharing one state database.
+- `<socket>.portable-ts.lock` prevents separate state directories from claiming the same LocalAPI socket.
+
+Both lock files are mode `0600`. They intentionally persist as inert lock inodes; the kernel releases the lock on normal exit or process death, so a stale file does not prevent recovery. A duplicate-start physical test against the lifecycle-test build returned exit 1 in 18 ms with `resource temporarily unavailable`; repeats against the later artifacts returned exit 1 in 17 ms and 20 ms. In both tests the existing node's hostname, operator, and complete preferences JSON remained unchanged, and the original daemon stayed `Running` with 15 peers.
+
+### Physical lifecycle checks on updated True Vale peercred build
+
+Lifecycle-test artifact SHA-256: `4c38074679ad3ad127559efe201ea6942188a5576b955da573ca3adafc7b0103`. Latest artifact after default-state bootstrap, absolute-path normalization, and caller-HOME preservation: `e418a0a14a274e939f4689d449ae5b0c54ce76eb7be1c26f30ae0b30c433b5b1`.
+
+| Test | Result |
+|---|---|
+| Graceful SIGTERM | PASS; wrapper and child exited in 106–108 ms in two runs. |
+| Socket cleanup after graceful stop | PASS; LocalAPI socket removed. |
+| Persistent state | PASS; `tailscaled.state` SHA-256 unchanged across graceful stop. |
+| Stale Unix socket recovery | PASS; a deliberately unbound stale socket in a separate throwaway state/run directory was replaced by the new daemon; LocalAPI reached `NeedsLogin` (expected for the un-enrolled throwaway node), then clean shutdown removed the socket. Test directory was deleted. |
+| Wrapper crash / child ownership | PASS; SIGKILL of the wrapper triggered the daemon's `Pdeathsig=SIGTERM`; child exited and socket disappeared. |
+| Crash recovery | PASS; a second start reused the same throwaway state and reacquired both persistent lock files after the crash; graceful shutdown released both locks; throwaway directory was deleted. |
+| Duplicate start | PASS with new locks; second wrapper rejected before daemon spawn or LocalAPI mutation; original runtime remained healthy. |
+| Private runtime paths | PASS on True Vale; daemon HOME/logpolicy/XDG roots stayed inside the configured state directory. |
+
+### Peer-credential authorization recheck
+
+The updated True Vale socket is mode `0666`, so filesystem mode alone does not enforce the admin boundary. With temporary execute-only ACL entries on the isolated test socket's parent directory (restored immediately after the test):
+
+- The configured `nobody` LocalAPI operator was allowed to change a test preference; the preference was restored to its original value afterward.
+- A different unprivileged UID (`www-data`) was denied with `Access denied: checkprefs access denied`; the full preference JSON was byte-for-byte unchanged.
+
+No tailnet ACL/policy was modified. This validates the distinction between the configured operator and an unrelated UID; it does not claim that every non-root UID is denied when explicitly configured as the operator.
+
+### Updated active workload
+
+On the final True Vale peercred artifact (`e418a0a1...`; enrolled runtime PIDs 91970/91980), the same three-round 24-request, concurrency-4, 64-KiB HTTPS workload returned 72/72 HTTP 200. Per-round CPU deltas were 6/6/7 ticks; storage read/write deltas were 0/0 bytes. Wrapper PSS stayed at 58,216 KiB; daemon PSS baseline/peak/final was 39,728/40,428/40,456 KiB, 40,456/41,060/41,112 KiB, and 41,112/41,552/41,552 KiB across the three rounds. A subsequent 60-second idle sample recorded 5 additional CPU ticks, zero storage read/write bytes, stable wrapper PSS/RSS of 58,216/58,224 KiB, and daemon PSS/RSS changing from 41,716/41,724 to 41,880/41,888 KiB. Thread/FD counts remained 8/9 for the wrapper and 9/25 for the daemon. These are controlled samples, not a long-term resource limit.
+
+### Altare / PRoot status for this change
+
+Altare's currently running isolated single-user PRoot runtime was restarted and verified healthy after the True Vale lifecycle work; its SOCKS5 Exit Node egress remained `67.213.121.191`, while direct host egress remained `88.211.218.115`. The updated single-user artifact was not deployed to Altare in this pass: Taildrop rejected transfer because the peer was owned by a different user, and Tailscale SSH policy did not authorize the required remote users. No ACL changes were requested or made. The updated wrapper's PRoot execution therefore remains INCONCLUSIVE pending an authorized artifact-delivery path. Earlier Altare primitive tests had already confirmed `flock` and directory `fsync` work under PRoot, but they do not substitute for running this exact updated artifact there.
+
+### Default-state bootstrap regression check on latest artifact
+
+The latest artifact (`e418a0a1...`) also fixes a subtle re-exec edge: after pinning `XDG_STATE_HOME` beneath the private runtime, the resolved default state path must be preserved across `exec` rather than recomputed from the newly pinned XDG path. `buildRunBootstrapEnv` now exports the resolved path as `PORTABLE_TS_STATE_DIR`, with unit coverage for HOME-derived, XDG-derived, and explicitly configured paths. The latest embedded AMD64 daemon was extracted from that artifact on a throwaway state and inspected with `go version -m`: SHA-256 `8f32d528685176145e4958fedc0bb46ec707930812c4792eac18a6b6daeb1d24`, Tailscale `v1.106.5`, `github.com/pkg/sftp v1.13.13`, and `github.com/kr/fs v0.1.0`. The extracted daemon and throwaway state were removed after inspection.
+
+A physical no-`--state-dir` test on the final artifact injected `HOME=/var/lib/portable-ts`, host XDG paths, and `TS_LOGS_DIR=/var/log/host`. The supervisor retained the caller's HOME and host XDG values while `PORTABLE_TS_STATE_DIR` resolved to `/tmp/ghost-default-final-test/xdg-root/portable-ts`; daemon HOME/STATE_DIRECTORY/TS_LOGS_DIR all matched that private path. Private config/data/cache/runtime/xdg-state directories were mode `0700`; the un-enrolled throwaway daemon reached the expected `NeedsLogin` state, graceful shutdown removed its socket, and the entire throwaway directory was deleted. The latest artifact was then started on the enrolled True Vale test state: CLI reported `Running` with 15 peers and SOCKS5 egress `67.213.121.191`; another duplicate-start probe was rejected in 17 ms with preferences unchanged. A separate relative-state-path probe passed as well: `PORTABLE_TS_STATE_DIR=relative-state` resolved to the absolute `/tmp/ghost-relative-state-test/relative-state` across re-exec, daemon HOME/STATE_DIRECTORY/TS_LOGS_DIR matched it, the throwaway node reached `NeedsLogin`, and graceful shutdown plus directory cleanup passed. On the final artifact, an additional hostile-environment physical check showed the supervisor retained the caller's `HOME=/var/lib/portable-ts` and host XDG values, while the daemon received only the private runtime HOME/STATE_DIRECTORY/TS_LOGS_DIR under `/tmp/ghost-env-home-test/state`; private directories were `0700`, the throwaway daemon reached `NeedsLogin`, and cleanup passed. The final enrolled runtime (PIDs 91970/91980) passed a duplicate-start attempt in 20 ms with its full preferences unchanged and remained `Running` with 15 peers.
+
+A temporary tailnet-only Serve endpoint was used while exploring an artifact transfer path, then reset. Final `serve status` was `{}` and `funnel status` reported `No serve config`; no Funnel/public endpoint was enabled. The local HTTP server was stopped. No production services/state, ACLs, host DNS/routes, or published `v0.2.0` artifacts were changed.

@@ -61,6 +61,8 @@ func TestBuildRunBootstrapEnvMovesAuthKeyOutOfEnvironment(t *testing.T) {
 	input := []string{
 		"PATH=/usr/bin", "HOME=/tmp/home", "HTTP_PROXY=http://127.0.0.1:8080",
 		"PORTABLE_TS_OPERATOR=nobody", "PORTABLE_TS_STATE_DIR=/tmp/state", "PORTABLE_TS_SOCKET=/tmp/run.sock",
+		"XDG_CONFIG_HOME=/host/config", "XDG_DATA_HOME=/host/data", "XDG_CACHE_HOME=/host/cache",
+		"XDG_STATE_HOME=/host/state", "XDG_RUNTIME_DIR=/run/user/1000", "TS_LOGS_DIR=/var/log/host",
 		"TS_AUTHKEY=tskey-auth-bootstrap-test", "TS_TEST_TOKEN=redacted", "GITHUB_API_TOKEN=redacted",
 		"CLOUDFLARE_ACCOUNT_ID=account-id", "SSH_AUTH_SOCK=/tmp/agent.sock",
 	}
@@ -90,6 +92,8 @@ func TestBuildRunBootstrapEnvMovesAuthKeyOutOfEnvironment(t *testing.T) {
 	for _, want := range []string{
 		"PATH=/usr/bin", "HOME=/tmp/home", "HTTP_PROXY=http://127.0.0.1:8080",
 		"PORTABLE_TS_OPERATOR=nobody", "PORTABLE_TS_STATE_DIR=/tmp/state", "PORTABLE_TS_SOCKET=/tmp/run.sock",
+		"XDG_CONFIG_HOME=/host/config", "XDG_DATA_HOME=/host/data", "XDG_CACHE_HOME=/host/cache",
+		"XDG_STATE_HOME=/host/state", "XDG_RUNTIME_DIR=/run/user/1000", "TS_LOGS_DIR=/var/log/host",
 		"PORTABLE_TS_BOOTSTRAPPED=1", "PORTABLE_TS_BOOTSTRAP_FILE=" + keyPath,
 	} {
 		if !strings.Contains(joined, want) {
@@ -102,6 +106,61 @@ func TestBuildRunBootstrapEnvMovesAuthKeyOutOfEnvironment(t *testing.T) {
 		if strings.Contains(joined, forbidden) {
 			t.Errorf("bootstrap env retained %q", forbidden)
 		}
+	}
+}
+
+func TestBuildRunBootstrapEnvPinsResolvedDefaultStateDir(t *testing.T) {
+	tests := []struct {
+		name string
+		env  []string
+		want string
+	}{
+		{name: "home default", env: []string{"PATH=/usr/bin", "HOME=/tmp/user-home"}, want: "/tmp/user-home/.local/state/portable-ts"},
+		{name: "xdg default", env: []string{"PATH=/usr/bin", "HOME=/tmp/user-home", "XDG_STATE_HOME=/tmp/user-state"}, want: "/tmp/user-state/portable-ts"},
+		{name: "explicit state dir", env: []string{"PATH=/usr/bin", "HOME=/tmp/user-home", "PORTABLE_TS_STATE_DIR=/tmp/explicit-state"}, want: "/tmp/explicit-state"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, keyPath, err := buildRunBootstrapEnv(tt.env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if keyPath != "" {
+				t.Fatalf("unexpected bootstrap key path %q", keyPath)
+			}
+			if stateDir, _ := envValue(got, "PORTABLE_TS_STATE_DIR"); stateDir != tt.want {
+				t.Fatalf("PORTABLE_TS_STATE_DIR = %q, want %q", stateDir, tt.want)
+			}
+			if home, _ := envValue(got, "HOME"); home != "/tmp/user-home" {
+				t.Fatalf("caller HOME = %q, want /tmp/user-home", home)
+			}
+			if tt.name == "xdg default" {
+				if xdg, _ := envValue(got, "XDG_STATE_HOME"); xdg != "/tmp/user-state" {
+					t.Fatalf("caller XDG_STATE_HOME = %q, want /tmp/user-state", xdg)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildRunBootstrapEnvResolvesRelativeStateDir(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(wd, "relative-state")
+	got, keyPath, err := buildRunBootstrapEnv([]string{"PATH=/usr/bin", "HOME=/tmp/home", "PORTABLE_TS_STATE_DIR=relative-state"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keyPath != "" {
+		t.Fatalf("unexpected bootstrap key path %q", keyPath)
+	}
+	if stateDir, _ := envValue(got, "PORTABLE_TS_STATE_DIR"); stateDir != want {
+		t.Fatalf("PORTABLE_TS_STATE_DIR = %q, want %q", stateDir, want)
+	}
+	if home, _ := envValue(got, "HOME"); home != "/tmp/home" {
+		t.Fatalf("caller HOME = %q, want /tmp/home", home)
 	}
 }
 
@@ -149,16 +208,24 @@ func TestDaemonChildEnvIsMinimal(t *testing.T) {
 		"TS_DEBUG_SAMPLE=1", "PORTABLE_TS_OPERATOR=nobody", "TS_AUTHKEY=redacted",
 		"TS_TEST_TOKEN=redacted", "GITHUB_API_TOKEN=redacted", "DAYTONA_API_KEY=redacted",
 		"IROH_SERVICES_API_SECRET=redacted", "CLOUDFLARE_ACCOUNT_ID=account-id",
-		"SSH_AUTH_SOCK=/tmp/agent.sock",
+		"SSH_AUTH_SOCK=/tmp/agent.sock", "XDG_CONFIG_HOME=/host/config", "XDG_DATA_HOME=/host/data",
+		"XDG_CACHE_HOME=/host/cache", "XDG_STATE_HOME=/host/state", "XDG_RUNTIME_DIR=/run/user/999",
+		"TS_LOGS_DIR=/var/log/host-tailscale",
 	}
-	got := daemonChildEnv(input)
+	got := daemonChildEnv(input, "/private/runtime")
 	joined := strings.Join(got, "\n")
-	for _, want := range []string{"PATH=/usr/bin", "HOME=/tmp/home", "HTTP_PROXY=http://127.0.0.1:8080", "TS_DEBUG_SAMPLE=1"} {
+	for _, want := range []string{
+		"PATH=/usr/bin", "HOME=/private/runtime", "HTTP_PROXY=http://127.0.0.1:8080", "TS_DEBUG_SAMPLE=1",
+		"XDG_CONFIG_HOME=/private/runtime/config", "XDG_DATA_HOME=/private/runtime/data",
+		"XDG_CACHE_HOME=/private/runtime/cache", "XDG_STATE_HOME=/private/runtime/xdg-state",
+		"XDG_RUNTIME_DIR=/private/runtime/runtime", "TS_LOGS_DIR=/private/runtime",
+	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("daemonChildEnv omitted %q from %q", want, joined)
 		}
 	}
 	for _, forbidden := range []string{
+		"/host/config", "/host/data", "/host/cache", "/host/state", "/run/user/999", "/var/log/host-tailscale",
 		"PORTABLE_TS_OPERATOR=", "TS_AUTHKEY=", "TS_TEST_TOKEN=", "GITHUB_API_TOKEN=",
 		"DAYTONA_API_KEY=", "IROH_SERVICES_API_SECRET=", "CLOUDFLARE_ACCOUNT_ID=", "SSH_AUTH_SOCK=",
 	} {
@@ -168,12 +235,17 @@ func TestDaemonChildEnvIsMinimal(t *testing.T) {
 	}
 }
 
-func TestCLIChildEnvPreservesSSHAgentOnlyForCLI(t *testing.T) {
-	input := []string{"PATH=/usr/bin", "SSH_AUTH_SOCK=/tmp/agent.sock", "TS_TEST_TOKEN=redacted"}
+func TestCLIChildEnvPreservesCallerHomeAndSSHAgent(t *testing.T) {
+	input := []string{
+		"PATH=/usr/bin", "HOME=/home/portable-ts", "XDG_CONFIG_HOME=/home/portable-ts/.config",
+		"SSH_AUTH_SOCK=/tmp/agent.sock", "TS_TEST_TOKEN=redacted",
+	}
 	cli := strings.Join(cliChildEnv(input), "\n")
-	daemon := strings.Join(daemonChildEnv(input), "\n")
-	if !strings.Contains(cli, "SSH_AUTH_SOCK=/tmp/agent.sock") {
-		t.Fatal("CLI child environment did not preserve SSH_AUTH_SOCK")
+	daemon := strings.Join(daemonChildEnv(input, "/private/runtime"), "\n")
+	for _, want := range []string{"HOME=/home/portable-ts", "XDG_CONFIG_HOME=/home/portable-ts/.config", "SSH_AUTH_SOCK=/tmp/agent.sock"} {
+		if !strings.Contains(cli, want) {
+			t.Errorf("CLI child environment did not preserve %q", want)
+		}
 	}
 	if strings.Contains(daemon, "SSH_AUTH_SOCK=") {
 		t.Fatal("daemon child environment unexpectedly preserved SSH_AUTH_SOCK")
@@ -254,6 +326,33 @@ func TestStatusResponseReadsControlPlaneTags(t *testing.T) {
 	if len(status.Self.Tags) != 1 || status.Self.Tags[0] != "tag:sample" {
 		t.Fatalf("unexpected self tags: %#v", status.Self.Tags)
 	}
+}
+
+func TestAcquireRuntimeLockExcludesSecondOwnerAndRecoversAfterClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "runtime.lock")
+	first, err := acquireRuntimeLock(path)
+	if err != nil {
+		t.Fatalf("acquire first lock: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0600 {
+		t.Fatalf("runtime lock mode = %04o, want 0600", got)
+	}
+	if second, err := acquireRuntimeLock(path); err == nil {
+		_ = second.Close()
+		t.Fatal("second runtime unexpectedly acquired an active lock")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	third, err := acquireRuntimeLock(path)
+	if err != nil {
+		t.Fatalf("lock was not released after owner close: %v", err)
+	}
+	_ = third.Close()
 }
 
 func TestEnsurePrivateDir(t *testing.T) {
