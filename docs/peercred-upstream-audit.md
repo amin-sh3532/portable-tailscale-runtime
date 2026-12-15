@@ -208,3 +208,18 @@ No production Tailscale service, host resolver file, ACL, sysctl, route, or pers
 - Local validation: wrapper tests, `go vet`, and both profile-tag test/vet commands passed; the full upstream `tailscale.com/net/dns/resolver` package tests passed. Four Linux artifacts (AMD64/ARM64, single-user/peercred) built and passed SHA256 verification; AMD64 `version`/`doctor` smoke tests passed. ARM64 artifacts were cross-built and ELF architecture-checked, not executed on the AMD64 host.
 - The invalid self-resolver `100.100.100.100` was rejected before daemon startup. The explicit resolver environment variable was confirmed present in the test daemon. The host resolver, tailnet-wide DNS, ACLs, host routes, production services, and production state were not changed.
 - Issue #48 remains open pending PR CI and review; no release or merge has been performed.
+
+### Altare PRoot MagicDNS: proxy path vs OS resolver — 2026-12-15
+
+- Official embedded Tailscale CLI on the isolated Altare single-user runtime reports the true-vale peer as `pt-e2e-tv-20261214.tail57d500.ts.net.` (`100.127.8.123`). `tailscale ping 100.127.8.123` passes 3/3 via DERP(ams), while `tailscale ping pt-e2e-tv-20261214.tail57d500.ts.net` fails before peer selection with `lookup ... on 127.0.0.11:53: no such host`.
+- Altare `/etc/resolv.conf` remains Docker's `127.0.0.11` stub with external upstreams `1.1.1.1` and `1.0.0.1`. `ip route get 100.100.100.100` routes via the container default gateway `172.18.0.1`; there is no TUN route for the Tailscale service IP in this userspace-networking setup. The stub returns the public `ts.net` SOA rather than the tailnet peer A record.
+- Crucially, the same MagicDNS FQDN resolves successfully inside the portable-ts SOCKS5 remote-DNS and HTTP-proxy dial paths: requests to the true-vale PeerAPI endpoint return the expected HTTP 403 for a generic GET, proving that the proxy paths resolved and reached the peer. Public SOCKS5 hostname control (`api.ipify.org`) returns HTTP 200.
+- Control: true vale's host `/etc/resolv.conf` points to `100.100.100.100`; a direct query returns the Altare peer A record and the official CLI resolves/pings Altare by MagicDNS name.
+- Conclusion: this is a narrower OS resolver integration limitation in Altare's Docker/PRoot userspace-networking environment, not a general MagicDNS failure in the Tailscale proxy dial path. The opt-in PeerAPI public DNS fallback from #48 does not configure the host resolver and does not make MagicDNS available to arbitrary host applications. Tracked in issue #49. No resolver file, host route, tailnet DNS, or production state was changed.
+
+### Altare inotify quota follow-up — 2026-12-15
+
+- Pinned upstream Tailscale 1.106.5 `feature/linuxdnsfight.watchFile` uses inotify only to watch the directory containing `resolv.conf` for external edits. `directManager.runFileWatcher` treats setup failure as best-effort: it logs `dns: inotify: ...` and returns. This watcher is not part of DNS forwarding and does not select a different DNS resolver.
+- At the latest sample, 35 processes with kernel real UID 988 were visible in the Altare PID namespace and one inotify instance was visible. After earlier `EMFILE` failures, one raw `inotify_init1` succeeded and 40 sequential create/close probes passed. The failure is intermittent; this does not identify a host-level quota consumer outside the container view.
+- SOCKS5 remote-DNS and HTTP-proxy hostname E2E passed while separate raw inotify probes had previously returned `EMFILE`, confirming that the proxy DNS failure is independent. See #45 and #49.
+- No sysctl, UID, host file limit, resolver file, ACL, or production service was changed.
