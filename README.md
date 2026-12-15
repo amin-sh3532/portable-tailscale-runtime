@@ -26,6 +26,8 @@ On a source node in userspace mode, use portable-ts ssh user@host; the official 
 
 State and extracted executables are stored under the configured state directory, which should remain private (0700). The systemd service runs as the dedicated unprivileged portable-ts user. If SSH server mode is enabled under the peercred profile, inbound Tailscale SSH can run sessions only as the same UID as the daemon; it cannot switch to root or another account. The tailnet SSH policy must explicitly permit that service account as the destination login user. A policy that permits only root will not provide inbound SSH access to an unprivileged peercred node. The wrapper sets a Linux parent-death signal on spawned child processes (the embedded daemon and CLI commands): if the supervisor is killed unexpectedly, its children receive SIGTERM instead of surviving as orphan processes.
 
+Ghost Profile physical validation, exact test artifact hashes, resource samples, and compatibility boundaries are recorded in [docs/ghost-profile-validation.md](docs/ghost-profile-validation.md).
+
 ## Build
 
 Requires Go 1.27.4 or newer and network access to download the pinned upstream dependencies.
