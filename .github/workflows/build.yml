@@ -20,6 +20,7 @@ jobs:
       - name: Test
         run: |
           go test ./...
+          go test -race -run '^TestRequestServerPipelinedOpenRead$' github.com/pkg/sftp
           go test -tags ts_omit_unixsocketidentity ./...
       - name: Vet
         run: |
