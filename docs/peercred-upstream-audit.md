@@ -240,3 +240,36 @@ No production Tailscale service, host resolver file, ACL, sysctl, route, or pers
 - `getent ahostsv4` for the FQDN still fails. `/etc/resolv.conf` remains Docker's `127.0.0.11`; `100.100.100.100` routes via `172.18.0.1`, not through the userspace Tailscale engine, and an explicit query to quad-100 did not return the peer record.
 - Temporary UDP and TCP bind-only probes to both `127.0.0.1:53` and `127.0.0.11:53` pass under the Altare PRoot process credentials. Public DNS through Docker's configured `127.0.0.11` resolver still works (`getent example.com` and `dig @127.0.0.11 example.com` pass). Bind availability does not prove that a listener can safely take over that path: no listener was started because Altare shares this container network namespace with production processes, and intercepting DNS could disrupt them. A loopback listener alone therefore does not establish transparent resolver integration.
 - No resolver file, Docker/host DNS, route, ACL, or production state was changed. No DNS bridge was implemented: the daemon's internal resolver access path and a safe way to direct ordinary applications to a local listener remain unproven.
+
+### REA binary-level audit: PeerAPI DNS control flow — 2026-12-15
+
+Artifact identity and scope:
+
+- REA 6.9.0 inspected the extracted reference daemon at `/tmp/rea-v026-extract-peercred/bin/1.106.5/amd64/tailscaled`, SHA-256 `8ca89f0b1ddaf6c308d6c18f424ac5774a34aa3582c6b7fe4e65743f3d0f2689`. Its embedded Go build record identifies `go1.27.4`, module `tailscale.com/cmd/tailscaled`, Tailscale `v1.106.5`, and the `github.com/tailscale/peercred` dependency. The build record is artifact metadata, not proof of compiler or dependency authenticity.
+- Static strings in that reference artifact include `HandlePeerDNSQuery`, `stubResolverForOS`, `forwardWithDestChan`, `HasConfiguredRouteFor`, and `userDialResolveAll`. The custom `portablePeerAPIDNSResolversFromEnv` symbol is not part of that reference artifact; it exists only in the patched test daemon.
+- Function-level REA/Ghidra evidence was collected from the isolated, patched physical test daemon `/tmp/portable-ts-physical-tv/state/bin/1.106.5/amd64/tailscaled`, SHA-256 `14aac7ee0aca27644d8276c6c18b87c1e0303441023ed254dda5e93d64f077d9`, which reports the same Tailscale `v1.106.5` and Go `1.27.4` build identity. This is the same-version implementation under test, not the unmodified reference artifact.
+
+Observed function entries in the patched test daemon:
+
+- `tailscale.com/net/dns/resolver.(*Resolver).HandlePeerDNSQuery` — `0x979f60`.
+- `tailscale.com/net/dns/resolver.portablePeerAPIDNSResolversFromEnv` — `0x979860` (portable-ts patch only).
+- `tailscale.com/net/tsdial.(*Dialer).userDialResolveAll` — `0x95f620`; its closure at `0x961320` calls `PeerAPIHTTPClient`.
+- `tailscale.com/ipn/ipnlocal.(*peerAPIHandler).handleDNSQuery` — `0xced020`.
+
+REA decompilation and native value-flow extraction were available and not truncated for these selected functions. The recovered pseudocode agrees with the pinned source control flow:
+
+1. The PeerAPI DoH handler checks DNS availability and peer/name authorization, parses the request, creates a five-second request context, and calls `Resolver.HandlePeerDNSQuery`. The response can additionally be observed by the App Connector path; that is separate from resolver selection.
+2. `HandlePeerDNSQuery` parses the DNS question and applies `allowName` before forwarding. On Linux it reads the system stub resolver. If that resolver is an ordinary address, it forwards to that address exactly as upstream does.
+3. If the stub resolver is Tailscale's own service IP (IPv4 or IPv6), or no system nameserver is available, the portable-ts patch first asks `HasConfiguredRouteFor` about the queried FQDN. A configured global route or matching split-DNS route suppresses the portable fallback. This includes an intentionally resolver-less configured route: the route-presence test is independent of whether the route has resolver entries. Ambient cloud-host fallback resolvers are excluded by upstream `HasConfiguredRouteFor`.
+4. Only when no configured route matches does the handler read `TS_PEERAPI_DNS_RESOLVERS`. The helper accepts at most four literal IP addresses, rejects parse failures, unspecified and multicast addresses, scoped addresses, Tailscale's own service IPs, and duplicates, and fixes the destination port to 53. `forwardWithDestChan` receives this explicit resolver list; an empty list retains upstream resolver selection.
+5. The wrapper supplies the validated environment value only to its embedded daemon child. The option is absent by default, does not inherit an ambient host value, and does not edit the host resolver, tailnet DNS settings, or routes.
+
+This confirms the intended separation: PeerAPI DoH DNS for peers using an Exit Node/App Connector is not the same mechanism as ordinary host `getaddrinfo`/libc resolution. `userDialResolveAll` is a distinct dial-time resolution path; its presence in the binary is not evidence that the container's OS resolver has been integrated with MagicDNS. The Altare PRoot OS-resolver limitation in #49 therefore remains separate and is not claimed fixed by #48.
+
+Analysis limitations:
+
+- Ghidra 12.2 reports Go 1.27.4 as untested and cannot recover the Go bootstrap/RTTI types. In the selected dossiers, Ghidra's function-body AddressSet was only one byte at the entry even though decompiler pseudocode was returned. Consequently, empty caller/callee/reference lists are not evidence of no callers, and this audit does not claim a complete machine-code call graph or semantic equivalence to source.
+- The unmodified reference artifact was identified by REA's Go build metadata and static strings. A full Ghidra decompilation of that separate SHA-256 was not completed; function-level decompilation cited above is from the same-version patched physical test daemon. Upstream source mapping and physical A/B/A/E2E results provide the independent cross-check.
+- High-p-code is a decompiler reconstruction, not original source or runtime behavior. The value-flow extractor's no-truncation result means only that its own selected-function limits were not reached; it does not remove the cross-function, aliasing, or unresolved-indirect-flow limitations.
+
+Conclusion: the persistent fix for #48 is the opt-in per-runtime resolver fallback already implemented in PR #42 (`19a038ee2062ee452b9dd20130e578ae1914167c`), not a global DNS or host-resolver change. Its trigger is narrow, its precedence guard preserves configured tailnet DNS routes, and the isolated physical A/B/A plus cross-node SOCKS5/HTTP proxy tests demonstrate the failure-to-success transition. No additional code change was justified by this REA pass. Keep #48 open until PR #42 completes review/CI and is merged; do not close it or roll out a production DNS configuration as part of this audit.
