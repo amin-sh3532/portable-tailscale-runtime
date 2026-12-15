@@ -99,11 +99,54 @@ The daemon's observed PSS rose by about 3.7 MiB across the three small rounds an
 | Altare inotify | Kernel UID 988's host-wide `max_user_instances=128` quota is nearly/fully consumed; bounded diagnostic script added. Upstream watcher failure is best-effort and does not affect DNS forwarding. #45 resolved/documented; external host holders remain unobservable. |
 | ARM64 | Both profile artifacts cross-built and ELF-checked; ARM64 runtime execution was not performed on these AMD64 hosts. |
 
+## Current-branch single-user execution under Altare PRoot — 2026-12-15
+
+### Build identity
+
+The current runtime source at commit `56bc34e7ccff5cfdb0d3c600585881f6e325aed0` was fetched by exact GitHub ref and built locally on Altare. The documentation-only follow-up commit `35a7c31` does not change runtime code. Build environment: Linux AMD64, PRoot-visible UID 0 / kernel UID 988, `CapEff=0`, `NoNewPrivs=1`, Go `1.27.4`, Tailscale `v1.106.5`, `ts_omit_unixsocketidentity`, `CGO_ENABLED=0`.
+
+| Artifact | SHA-256 |
+|---|---|
+| `portable-ts` single-user AMD64 wrapper | `fbb3ee1ed1babba7db234feea2a76362934f3d3fecac22ac4f85c6bc5fd352a9` |
+| Embedded `tailscaled` | `6fcefea294c2dbced7475854762983fe1a02701e1116e0b493ffcc9131cab7b5` |
+| Embedded `tailscale` CLI | `71b12bee53044f46980f415b56a904d356a5a553358f0f02f396d09b37bae5ee` |
+
+The build completed successfully (442.82 seconds). The wrapper reported `portable-ts ghost-altare-20261215 (Tailscale 1.106.5; profile=single-user)` and `file` identified a statically linked Linux x86-64 ELF. This is an actual AMD64 build, not a cross-build.
+
+### GHOST-20261215-001 — startup, isolation, idle footprint, shutdown and restart
+
+The previous isolated Altare runtime was gracefully stopped before replacing its extracted daemon. Its state hash was unchanged across that stop (`691b4332d5e1b7c036434cf5f2f425d9a11bfff239df3980c85860740327f0e2`) and its LocalAPI socket was removed. The current-branch wrapper then started against the same isolated state and socket; log output showed `Switching ipn state Starting -> Running` and the existing node `pt-e2e-altare-20261214.tail57d500.ts.net`. No SSH, Exit Node, peer connectivity, or general official CLI tests were run.
+
+Observed runtime: wrapper PID `53466`, daemon PID `53476`; both kernel UID 988. The daemon received only the private runtime paths:
+
+- `HOME`, `STATE_DIRECTORY`, and `TS_LOGS_DIR` = `/tmp/portable-ts-physical-altare/state`.
+- `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`, and `XDG_RUNTIME_DIR` = the corresponding private subdirectories under that state directory.
+- State root and all five private XDG directories were mode `0700`. LocalAPI socket was mode `0600`; state lock and socket lock files were regular files mode `0600`.
+- The daemon's open file descriptors were limited to the configured private state, configured socket-lock location, and kernel control files; no host HOME/XDG/log path was observed.
+
+A single 60.27-second idle sample on this updated artifact recorded:
+
+| Process | CPU tick delta | `/proc/io` read delta | `/proc/io` write delta | PSS/RSS at start → end | Threads / FDs |
+|---|---:|---:|---:|---:|---:|
+| Wrapper | 0 | 0 bytes | 0 bytes | 57,580/57,596 → 57,581/57,596 KiB* | 7 / 9 |
+| Daemon | 5 | 0 bytes | 4,096 bytes | 38,724/38,740 → 38,725/38,740 KiB | 8 / 20 |
+
+`/proc/PID/io` counters are storage I/O, not network traffic. `*` This run's wrapper `VmRSS` and `smaps_rollup` RSS agreed and showed 30 mappings, unlike the previously observed anomalous PRoot wrapper reading (156 KiB RSS / 148 KiB PSS with 806 mappings). However, no independent attributable memory source was obtained; do not use this one wrapper sample to set a memory budget or claim the prior PRoot measurement issue is fully resolved. The daemon's own RSS/PSS sample is reported separately. This is one idle observation, not a long-term guarantee.
+
+The current artifact was gracefully stopped: wrapper and daemon exited, LocalAPI socket was removed, and the state hash remained exactly `691b4332d5e1b7c036434cf5f2f425d9a11bfff239df3980c85860740327f0e2`. It was then restarted once with the same state and socket. The restart reacquired both mode-0600 locks, restored the mode-0600 socket, and logs again showed the existing node transition to `Running`; state hash remained unchanged. The final isolated runtime was intentionally left running as wrapper PID `53794` and daemon PID `53804`.
+
+Altare emitted the already-known `inotify_init1: too many open files` / `dns.noopManager` and UDP buffer `operation not permitted` warnings. No DNS test or configuration change was made; these are existing PRoot/host constraints, not evidence of a Ghost Profile regression.
+
+### GHOST-20261215-002 — duplicate-start exclusion
+
+With the updated artifact running as PIDs `53466/53476`, exactly one competing wrapper was started against the same state and socket. It exited 1 in approximately one second with `state directory is already in use by another portable-ts runtime: resource temporarily unavailable`. The original wrapper and daemon remained alive with the same PIDs, and the original wrapper still had exactly the same single daemon child (`53476`). Process inspection found exactly one daemon using the isolated state path. No preferences were queried or changed. This validates the wrapper-level state lock in the Altare PRoot environment; it does not repeat the prior True Vale peercred race test.
+
+No production `/opt/altare-node` binary or state, host DNS, ACL, route, public Funnel, or stable `v0.2.0` artifact was changed.
+
 ## Remaining Ghost Profile evidence gaps
 
 These are the only remaining items to track for this workstream; do not treat older compatibility, DNS, ARM64, Serve/Funnel, or ACL notes elsewhere in this historical matrix as active Ghost Profile gates.
 
-- Updated single-user artifact execution under Altare PRoot: previously INCONCLUSIVE because the updated artifact was not delivered. A current-branch build/run attempt is being pursued without changing production or tailnet policy.
 - Longer idle/active soak and independent, attributable Altare wrapper memory accounting. The existing PRoot wrapper RSS/PSS value is invalid; daemon-only memory observations remain valid only for the daemon process.
 - Keep the peercred (distinct kernel peer UID) and single-user (same-UID shared LocalAPI administrative capability) security contracts explicit. Do not describe the single-user profile as multi-user authorization or weaken peercred checks for convenience.
 
