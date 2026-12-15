@@ -478,20 +478,122 @@ func extractBinaries(stateDir string) (binaryPaths, error) {
 func installEmbedded(path string, data []byte) error {
 	sum := sha256.Sum256(data)
 	expected := hex.EncodeToString(sum[:])
-	if got, e := os.ReadFile(path + ".sha256"); e == nil && strings.TrimSpace(string(got)) == expected {
-		if st, se := os.Stat(path); se == nil && st.Mode().IsRegular() && st.Size() == int64(len(data)) && st.Mode().Perm()&0111 != 0 {
-			return nil
-		}
+
+	// Serialize installers for the same versioned path. The lock is held
+	// across both atomic renames so concurrent starts cannot observe a
+	// binary/sidecar pair from different generations.
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fmt.Errorf("open embedded binary lock: %w", err)
 	}
-	tmp := path + ".tmp"
-	if e := os.WriteFile(tmp, data, 0700); e != nil {
-		return e
+	defer lock.Close()
+	if err := lock.Chmod(0600); err != nil {
+		return fmt.Errorf("secure embedded binary lock: %w", err)
 	}
-	if e := os.Rename(tmp, path); e != nil {
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("lock embedded binary: %w", err)
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+
+	if embeddedBinaryMatches(path, int64(len(data)), expected) {
+		return nil
+	}
+	if err := atomicWriteFile(path, data, 0700); err != nil {
+		return fmt.Errorf("replace embedded binary: %w", err)
+	}
+	if err := atomicWriteFile(path+".sha256", []byte(expected+"\n"), 0600); err != nil {
+		return fmt.Errorf("write embedded binary digest: %w", err)
+	}
+	return nil
+}
+
+// atomicWriteFile writes and syncs a unique temporary file in the destination
+// directory, then atomically renames it over the destination and syncs the
+// directory entry. A failed/interrupted write leaves the previous file intact.
+func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
+	return atomicWriteFileWith(path, data, mode, func(w io.Writer, b []byte) (int, error) {
+		return w.Write(b)
+	})
+}
+
+func atomicWriteFileWith(path string, data []byte, mode os.FileMode, write func(io.Writer, []byte) (int, error)) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
 		_ = os.Remove(tmp)
-		return e
 	}
-	return os.WriteFile(path+".sha256", []byte(expected+"\n"), 0600)
+	if err := f.Chmod(mode); err != nil {
+		cleanup()
+		return err
+	}
+	n, err := write(f, data)
+	if err != nil {
+		cleanup()
+		return err
+	}
+	if n != len(data) {
+		cleanup()
+		return io.ErrShortWrite
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// embeddedBinaryMatches verifies the bytes on disk rather than trusting a
+// digest sidecar plus file metadata. Lstat and SameFile also reject symlinks.
+func embeddedBinaryMatches(path string, expectedSize int64, expectedSHA256 string) bool {
+	digest, err := os.ReadFile(path + ".sha256")
+	if err != nil || strings.TrimSpace(string(digest)) != expectedSHA256 {
+		return false
+	}
+	before, err := os.Lstat(path)
+	if err != nil || !before.Mode().IsRegular() || before.Size() != expectedSize || before.Mode().Perm()&0111 == 0 {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(before, opened) || !opened.Mode().IsRegular() {
+		return false
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil || n != expectedSize {
+		return false
+	}
+	after, err := f.Stat()
+	if err != nil || !os.SameFile(opened, after) || after.Size() != expectedSize {
+		return false
+	}
+	currentPath, err := os.Lstat(path)
+	if err != nil || !currentPath.Mode().IsRegular() || !os.SameFile(opened, currentPath) {
+		return false
+	}
+	return hex.EncodeToString(h.Sum(nil)) == expectedSHA256
 }
 
 func envValue(env []string, name string) (string, bool) {

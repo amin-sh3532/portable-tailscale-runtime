@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -460,6 +462,165 @@ func TestInstallEmbeddedWritesPrivateExecutableAndDigest(t *testing.T) {
 	// A second install with the same digest must be idempotent.
 	if err := installEmbedded(path, payload); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInstallEmbeddedRepairsSameSizeBinaryTampering(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tailscaled")
+	original := []byte("trusted-binary")
+	if err := installEmbedded(path, original); err != nil {
+		t.Fatal(err)
+	}
+	// Preserve the valid sidecar, executable bit, and exact file size while
+	// changing the actual bytes. Metadata-only checks must not accept this.
+	tampered := []byte("trussed-binary")
+	if len(tampered) != len(original) {
+		t.Fatal("test payloads must have equal length")
+	}
+	if err := os.WriteFile(path, tampered, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := installEmbedded(path, original); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(original) {
+		t.Fatalf("binary = %q, want restored trusted payload %q", got, original)
+	}
+}
+
+func TestInstallEmbeddedReplacesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tailscale")
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("attacker-controlled"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("trusted"))
+	if err := os.WriteFile(path+".sha256", []byte(hex.EncodeToString(sum[:])+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := installEmbedded(path, []byte("trusted")); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("installed executable path remains a symlink")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "trusted" {
+		t.Fatalf("binary = %q, want trusted", got)
+	}
+	linked, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(linked) != "attacker-controlled" {
+		t.Fatalf("symlink target was unexpectedly modified: %q", linked)
+	}
+}
+
+func TestInstallEmbeddedRepairsInvalidFileMetadata(t *testing.T) {
+	tests := []struct {
+		name string
+		data []byte
+		mode os.FileMode
+	}{
+		{name: "truncated", data: []byte("short"), mode: 0700},
+		{name: "oversized", data: []byte("trusted-binary-with-extra"), mode: 0700},
+		{name: "not-executable", data: []byte("trusted-binary"), mode: 0600},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "tailscaled")
+			original := []byte("trusted-binary")
+			if err := installEmbedded(path, original); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, tt.data, tt.mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := installEmbedded(path, original); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != string(original) {
+				t.Fatalf("binary = %q, want %q", got, original)
+			}
+		})
+	}
+}
+
+func TestAtomicWriteFileInterruptedWritePreservesDestination(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tailscaled")
+	if err := os.WriteFile(path, []byte("previous-good-binary"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	injected := errors.New("simulated interrupted write")
+	err := atomicWriteFileWith(path, []byte("new-binary-payload"), 0700, func(w io.Writer, b []byte) (int, error) {
+		n, writeErr := w.Write(b[:3])
+		if writeErr != nil {
+			return n, writeErr
+		}
+		return n, injected
+	})
+	if !errors.Is(err, injected) {
+		t.Fatalf("atomicWriteFileWith error = %v, want injected failure", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "previous-good-binary" {
+		t.Fatalf("destination changed after interrupted write: %q", got)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != filepath.Base(path) {
+		t.Fatalf("temporary file leaked after interrupted write: %v", entries)
+	}
+}
+
+func TestInstallEmbeddedConcurrentExtraction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tailscaled")
+	payload := []byte("concurrent-trusted-payload")
+	const workers = 12
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- installEmbedded(path, payload)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	sum := sha256.Sum256(payload)
+	if !embeddedBinaryMatches(path, int64(len(payload)), hex.EncodeToString(sum[:])) {
+		t.Fatal("concurrent extraction left an invalid binary or digest")
 	}
 }
 

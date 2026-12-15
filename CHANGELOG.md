@@ -9,7 +9,7 @@ All notable changes to Portable Tailscale Runtime are documented here.
 - Peer-credential Linux artifacts alongside the existing single-user compatibility profile, for per-UID LocalAPI authorization and optional operator users.
 - Build profile reporting in the version and doctor commands.
 - Linux parent-death signaling for spawned daemon and CLI subprocesses, preventing orphan processes if the portable-ts supervisor is killed unexpectedly.
-- Align the embedded github.com/pkg/sftp dependency with upstream Tailscale 1.106.5 (v1.13.11) instead of retaining the wrapper's obsolete v1.13.13 pin.
+- Retain github.com/pkg/sftp v1.13.13 for the embedded SSH/SFTP server to include the fix for GO-2026-7077; this intentionally overrides upstream Tailscale 1.106.5's vulnerable v1.13.11 pin.
 - Add an opt-in `--peerapi-dns-resolvers` fallback for public PeerAPI DNS queries when the system stub resolver points back to Tailscale and no configured tailnet global or matching split-DNS route exists.
 
 ### Changed

@@ -272,4 +272,25 @@ Analysis limitations:
 - The unmodified reference artifact was identified by REA's Go build metadata and static strings. A full Ghidra decompilation of that separate SHA-256 was not completed; function-level decompilation cited above is from the same-version patched physical test daemon. Upstream source mapping and physical A/B/A/E2E results provide the independent cross-check.
 - High-p-code is a decompiler reconstruction, not original source or runtime behavior. The value-flow extractor's no-truncation result means only that its own selected-function limits were not reached; it does not remove the cross-function, aliasing, or unresolved-indirect-flow limitations.
 
-Conclusion: the persistent fix for #48 is the opt-in per-runtime resolver fallback already implemented in PR #42 (`19a038ee2062ee452b9dd20130e578ae1914167c`), not a global DNS or host-resolver change. Its trigger is narrow, its precedence guard preserves configured tailnet DNS routes, and the isolated physical A/B/A plus cross-node SOCKS5/HTTP proxy tests demonstrate the failure-to-success transition. No additional code change was justified by this REA pass. Keep #48 open until PR #42 completes review/CI and is merged; do not close it or roll out a production DNS configuration as part of this audit.
+Conclusion: the persistent fix for #48 is the opt-in per-runtime resolver fallback already implemented in PR #42 (`19a038ee2062ee452b9dd20130e578ae1914167c`), not a global DNS or host-resolver change. Its trigger is narrow, its precedence guard preserves configured tailnet DNS routes, and the isolated physical A/B/A plus cross-node SOCKS5/HTTP proxy tests demonstrate the failure-to-success transition. No additional code change was justified by this REA pass. Issue #48 was subsequently closed as implemented and physically validated in draft PR #42; closure records implementation, not merge or release. Do not roll out a production DNS configuration as part of this audit.
+
+### Embedded executable integrity and atomic extraction — 2026-12-15
+
+Issue #29 reproduced a real same-size tampering case: the v0.2.0 extractor trusted the expected `.sha256` sidecar plus file size/mode and never hashed the current executable. The repair in this branch now:
+
+- Computes the expected digest from the embedded payload and verifies the actual on-disk bytes before skipping extraction.
+- Uses `Lstat` and file-identity checks to reject symlinks/non-regular files and to ensure the path still names the file that was hashed.
+- Serializes concurrent installers for the same versioned path with an advisory file lock. The lock is kernel-released if a process exits unexpectedly.
+- Writes each executable and sidecar to a unique temporary file in the same directory, applies the intended mode, writes and `fsync`s the file, atomically renames it, and syncs the containing directory. A failed write leaves the previous destination intact; the sidecar is replaced atomically only after the executable.
+- Adds regression coverage for same-size byte tampering with an unchanged valid sidecar, wrong sidecar, truncated and oversized files, missing executable bits, symlink destinations (even with a matching sidecar), interrupted writes, and 12 concurrent extraction attempts.
+
+A build-tagged test (`portable_embed`) additionally loads the real embedded `tailscaled` and `tailscale` payloads and exercises install → same-size tamper → verify rejection → repair for both artifact names under both `amd64` and `arm64` versioned paths. This validates bytes and extraction behavior for cross-built ARM64 payloads on the AMD64 host; it does not execute ARM64 code.
+
+### SFTP dependency security override — 2026-12-15
+
+- Official Tailscale v1.106.5 declares `github.com/pkg/sftp v1.13.11`, but that version is affected by GO-2026-7077 / GHSA-2cq8-f6vp-3rjq. The Go vulnerability database marks versions before v1.13.13 affected and v1.13.13 fixed. The portable root module therefore intentionally overrides the upstream pin to `v1.13.13`; this is a deliberate security divergence, not accidental dependency drift. See https://pkg.go.dev/vuln/GO-2026-7077 and https://github.com/pkg/sftp/releases/tag/v1.13.13.
+- The root module graph selects `github.com/pkg/sftp v1.13.13` for the embedded daemon; the upstream module's v1.13.11 edge remains visible in the graph but loses to the root module's higher selected version. `github.com/kr/fs v0.1.0` is included as the new indirect dependency required by v1.13.13.
+- `go test github.com/pkg/sftp` passes. The upstream `TestIntegrationSFTP` was rerun against a daemon built from the current v1.106.5 source and the selected v1.13.13 graph: both SFTP v2 and forced-v1 transfer subtests passed, including create/write/read-back and ownership checks. Temporary test user/groups and test files were removed after the run.
+- AMD64 and ARM64 daemon build metadata both report `github.com/pkg/sftp v1.13.13`. The four portable artifacts (AMD64/ARM64 × peercred/single-user) built successfully; SHA256SUMS verification passed. AMD64 CLI smoke tests passed. ARM64 remains cross-built/metadata-checked, not executed on this host.
+
+The published v0.2.0 artifact remains immutable. These changes are unreleased and live only on the PR branch.
