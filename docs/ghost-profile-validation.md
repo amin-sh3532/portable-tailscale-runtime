@@ -142,7 +142,7 @@ Lifecycle-test artifact SHA-256: `4c38074679ad3ad127559efe201ea6942188a5576b955d
 
 ### Peer-credential authorization recheck
 
-The updated True Vale socket is mode `0666`, so filesystem mode alone does not enforce the admin boundary. With temporary execute-only ACL entries on the isolated test socket's parent directory (restored immediately after the test):
+The updated True Vale socket is mode `0666`, so filesystem mode alone does not enforce the admin boundary. With temporary execute-only ACL entries on the isolated test socket's parent directory (removed during final cleanup; final audit confirmed the directory returned to mode `0750` with no named ACL entries):
 
 - The configured `nobody` LocalAPI operator was allowed to change a test preference; the preference was restored to its original value afterward.
 - A different unprivileged UID (`www-data`) was denied with `Access denied: checkprefs access denied`; the full preference JSON was byte-for-byte unchanged.
@@ -231,7 +231,7 @@ Pinned Tailscale 1.106.5 exposes LocalAPI `GET /localapi/v0/dns-query?name=...&t
 Added [`scripts/probe-localapi-dns-query.py`](../scripts/probe-localapi-dns-query.py), a read-only probe of that endpoint. It was run successfully:
 
 - Altare single-user runtime: A query for True Vale MagicDNS returned `100.127.8.123`; A/AAAA queries for `example.com` returned public answers. The response identified the True Vale PeerAPI DoH resolver `http://100.127.8.123:54467/dns-query`.
-- True Vale peercred runtime: the same query was run as the configured `nobody` operator (with a temporary execute-only ACL on the isolated socket parent, restored immediately); it returned Altare MagicDNS A `100.113.197.117` and the configured public upstream resolvers.
+- True Vale peercred runtime: the same query was run as the configured `nobody` operator (with a temporary execute-only ACL on the isolated socket parent, removed during final cleanup); it returned Altare MagicDNS A `100.113.197.117` and the configured public upstream resolvers.
 
 A temporary Python UDP bridge prototype on `127.0.0.1:5353` translated DNS A/AAAA requests to the LocalAPI endpoint and successfully returned the MagicDNS A record and public A/AAAA answers. The prototype was stopped and removed. It did not alter `/etc/resolv.conf` or listen on port 53.
 
@@ -241,4 +241,9 @@ The daemon's internal resolver and PeerAPI DNS path work; the failure is wiring 
 
 A local bridge can safely listen on a dedicated loopback port (for example `127.0.0.1:5353`) for applications that support a custom DNS server. That alone does not change the system resolver, which reads Docker's `127.0.0.11` stub and expects port 53. Making all ordinary applications use the bridge would require one of: a private resolver-file overlay for processes launched through an additional namespace/PRoot layer; host/container resolver configuration; or interception of the shared Docker DNS address. The latter two are not authorized, and Altare has no `proot` executable or available mount namespace capability for a private overlay in this test environment.
 
-No listener was started on `127.0.0.11:53`, `127.0.0.1:53`, or any shared DNS address; no host resolver file, Docker DNS config, ACL, route, or sysctl was changed. The dedicated-port prototype was stopped. Issue #49 remains open because ordinary OS MagicDNS is still unavailable; the supported proxy and LocalAPI paths are proven functional.
+No listener was started on `127.0.0.11:53`, `127.0.0.1:53`, or any shared DNS address; no host resolver file, Docker DNS config, tailnet ACL, persistent filesystem ACL, route, or sysctl was changed. The dedicated-port prototype was stopped. Issue #49 remains open because ordinary OS MagicDNS is still unavailable; the supported proxy and LocalAPI paths are proven functional.
+
+
+### Temporary socket-parent ACL cleanup verification — 2026-12-15
+
+The temporary `nobody` and `www-data` execute-only ACL entries used for peercred/LocalAPI tests were not removed by the first ACL-restore helper (the saved `getfacl -cp` snapshot omitted the path header needed by `setfacl --restore`). A final audit detected the named entries; they were explicitly removed with `setfacl -x`. The True Vale isolated test socket parent is now back to its original `0750 portable-ts:portable-ts` mode, with only owner/group/other ACL entries. The LocalAPI socket remains mode `0666`; the test runtime is `Running` with 15 peers. No tailnet ACL or production path was changed.
