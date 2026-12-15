@@ -28,6 +28,8 @@ PORTABLE_TS_HOSTNAME=${HOSTNAME}
 # Optional: TS_AUTHKEY=... (stored only in this root-readable environment file).
 # Optional: PORTABLE_TS_STATE_DIR=/var/lib/portable-ts
 # Optional: PORTABLE_TS_SOCKET=/run/portable-ts/tailscaled.sock
+# Peer-credential profile: set PORTABLE_TS_OPERATOR=USERNAME to persist the
+# non-root LocalAPI operator across service restarts and login recovery.
 ENV
 fi
 chown root:portable-ts /etc/portable-ts/runtime.env

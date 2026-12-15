@@ -12,7 +12,7 @@ The runtime embeds the real upstream tailscaled and tailscale programs built fro
 - Official userspace networking: no TUN device and no host-route changes.
 - Independent node identity, state directory, and LocalAPI socket.
 - Interactive browser login or optional auth-key enrollment.
-- Full upstream CLI passthrough: status, ip, ssh, set, funnel, serve, exit-node, ping, netcheck, and other commands in the pinned release.
+- Upstream CLI passthrough for supported LocalAPI commands: status, ip, ssh, set, funnel, serve, exit-node, ping, netcheck, and others. Upstream update and experimental appliance-flashing/VM-provisioning commands are deliberately omitted in Portable mode.
 - Tailscale SSH and SSH policy enforcement performed by the official daemon on the destination node.
 - Node tags are supplied by the control plane and visible through official status APIs. This project does not hardcode or assign tag names.
 - Optional localhost SOCKS5 and HTTP proxies, disabled by default to avoid port conflicts.
@@ -24,7 +24,11 @@ The tailnet control plane remains the source of truth for tags, ACLs/grants, SSH
 
 On a source node in userspace mode, use portable-ts ssh user@host; the official CLI creates the required userspace proxy connection. This command delegates the SSH protocol session to the host OpenSSH client, so the openssh-client package must be installed. Enabling the SSH server on this node is optional and is controlled through portable-ts set --ssh=true. It is not enabled by default. Assigning a node tag such as tag:co-admin does not by itself grant inbound Tailscale SSH access: the tailnet policy must also contain a matching SSH rule for the source, destination, and local login user. After enabling the server, inspect portable-ts status for control-plane health warnings; the message that no access controls allow anyone to access the device means the SSH policy still needs an administrator change.
 
-State and extracted executables are stored under the configured state directory, which should remain private (0700). The systemd service runs as the dedicated unprivileged portable-ts user. If SSH server mode is enabled on this node, its local user mapping is limited by the daemon's privileges and the SSH policy.
+State and extracted executables are stored under the configured state directory, which should remain private (0700). The systemd service runs as the dedicated unprivileged portable-ts user. If SSH server mode is enabled under the peercred profile, inbound Tailscale SSH can run sessions only as the same UID as the daemon; it cannot switch to root or another account. The tailnet SSH policy must explicitly permit that service account as the destination login user. A policy that permits only root will not provide inbound SSH access to an unprivileged peercred node. The wrapper sets a Linux parent-death signal on spawned child processes (the embedded daemon and CLI commands): if the supervisor is killed unexpectedly, its children receive SIGTERM instead of surviving as orphan processes.
+
+Ghost Profile physical validation, exact test artifact hashes, resource samples, and compatibility boundaries are recorded in [docs/ghost-profile-validation.md](docs/ghost-profile-validation.md).
+
+Portable updates are delivered as complete, verified Portable release artifacts—not through portable-ts update or Tailscale's background updater. See [docs/portable-updates.md](docs/portable-updates.md).
 
 ## Build
 
@@ -36,19 +40,23 @@ Run the validation suite and build both Linux architectures:
 go test ./...
 go test -race ./...
 go test -tags ts_omit_unixsocketidentity ./...
+go test -tags ts_omit_clientupdate,ts_omit_flashappliance ./...
+go test -tags ts_omit_unixsocketidentity,ts_omit_clientupdate,ts_omit_flashappliance ./...
 go vet ./...
 go vet -tags ts_omit_unixsocketidentity ./...
+go vet -tags ts_omit_clientupdate,ts_omit_flashappliance ./...
+go vet -tags ts_omit_unixsocketidentity,ts_omit_clientupdate,ts_omit_flashappliance ./...
 VERSION=v0.2.0 TAILSCALE_VERSION=v1.106.5 scripts/build-linux.sh
 ```
 
-For production releases, push a stable `vX.Y.Z` tag. The stable-release workflow rebuilds, verifies, and attaches both architecture binaries, checksums, and license notices to the GitHub Release. Prerelease tags containing a hyphen are not published by that workflow.
+For production releases, push a stable `vX.Y.Z` tag. The stable-release workflow rebuilds, verifies, and attaches both build profiles for both architectures, checksums, and license notices to the GitHub Release. Prerelease tags containing a hyphen are not published by that workflow.
 
-The build script compiles upstream tailscaled and tailscale for each target, embeds them into portable-ts, and emits:
-- dist/portable-ts-linux-amd64
-- dist/portable-ts-linux-arm64
-- dist/TAILSCALE-LICENSE
-- dist/THIRD_PARTY_NOTICES.md
-- dist/SHA256SUMS
+The build script compiles upstream tailscaled and tailscale for each target, embeds them into portable-ts, and emits two profiles for each architecture:
+- dist/portable-ts-linux-amd64 and dist/portable-ts-linux-arm64 — single-user compatibility profile.
+- dist/portable-ts-linux-amd64-peercred and dist/portable-ts-linux-arm64-peercred — upstream Unix socket peer-credential profile.
+- dist/TAILSCALE-LICENSE, dist/THIRD_PARTY_NOTICES.md, and dist/SHA256SUMS.
+
+The version and doctor commands report the embedded build profile. The unsuffixed artifact names are retained for compatibility with v0.2.0.
 
 The embedded binaries are generated build artifacts and are not committed to the repository.
 
@@ -73,15 +81,59 @@ Useful commands:
 
 To use a separate state directory or socket, set PORTABLE_TS_STATE_DIR and PORTABLE_TS_SOCKET in the environment.
 
-## Restricted single-user environments (proot/containers)
+## Runtime environment and credential handling
 
-Linux release binaries are built with upstream Tailscale's `ts_omit_unixsocketidentity` build tag. This disables LocalAPI peer-UID authorization, which otherwise assumes a privileged bootstrap step to configure an operator and can prevent an unprivileged proot process from configuring its own daemon. The runtime compensates by treating the LocalAPI socket as a same-user capability: the state directory is forced to mode `0700`, and upstream creates the LocalAPI socket with mode `0600`. Keep the state directory and socket inside a private per-user filesystem location. Any process running as the same OS user can control this isolated node; do not share that account with untrusted workloads. This does not grant host root, TUN, NET_ADMIN, or host-route access.
+`portable-ts run` re-executes itself once with a filtered environment before starting the daemon. The long-running supervisor and `tailscaled` receive only documented runtime settings (such as PATH/HOME, locale, proxy configuration, `TS_LOGS_DIR`, and non-secret `TS_DEBUG_*` knobs); unrelated project variables and ambient API tokens from Sigillo or the calling shell are not inherited. The daemon does not receive `SSH_AUTH_SOCK`; that variable is retained only for short-lived CLI subprocesses that may need the user's SSH agent.
+
+`TS_AUTHKEY`, when supplied for first enrollment or machine-auth recovery, is moved across the re-exec boundary through a mode-0600 temporary file. The wrapper reads and removes that file before starting `tailscaled`, then passes the key only to the one-shot `tailscale up` CLI through its own mode-0600 temporary file. The key is not kept in the wrapper or daemon environment. `PORTABLE_TS_OPERATOR` is read by the wrapper as non-secret configuration and is not passed to `tailscaled`.
+
+Proxy environment variables are deliberately preserved because they may be required to reach the control plane. Treat any credentials embedded in proxy URLs as runtime credentials; do not put unrelated API tokens or project secrets in proxy variables.
+
+## Linux build profiles
+
+### Peer-credential profile (recommended for ordinary Linux)
+
+Use the `-peercred` artifact on ordinary Linux hosts. It keeps upstream Unix socket peer-UID/PID identity enabled. A non-root daemon owner can operate its own node; an explicitly configured operator can write preferences with `portable-ts set --operator=USERNAME`; other local UIDs are read-only. The operator role is not local-admin. Root-only LocalAPI operations, including serving filesystem paths or Unix sockets, remain restricted to root. The default systemd service runs as the dedicated `portable-ts` user, which can manage its own daemon without granting other UIDs write access.
+
+Configure a persistent operator in `/etc/portable-ts/runtime.env` before starting the systemd service:
+
+```sh
+PORTABLE_TS_OPERATOR=USERNAME
+```
+
+For a manually launched runtime, pass `--operator=USERNAME` to `portable-ts run`. The runtime also supports `portable-ts set --operator=USERNAME` for an immediate preference change; use the environment variable or run flag as the durable source of truth so the operator is reapplied if the service has to recover through `tailscale up` while logged out or awaiting machine approval.
+
+For the systemd service installed by this repository, add the operator to the service's dedicated group so it can traverse the `0750` runtime directory, then start a fresh login session to pick up the supplementary group:
+
+```sh
+sudo usermod -aG portable-ts USERNAME
+```
+
+The operator then uses the same `portable-ts` binary and the service socket. Its own private default state/cache directory is used only to extract the embedded CLI; do not point `PORTABLE_TS_STATE_DIR` at the daemon's private state directory:
+
+```sh
+PORTABLE_TS_SOCKET=/run/portable-ts/tailscaled.sock portable-ts set --accept-dns=false
+```
+
+If the daemon uses a custom socket path, substitute that path. Keep the socket parent restricted to the daemon owner and an explicitly shared group (the service uses mode `0750` and group `portable-ts`); do not make it world-traversable merely to enable operator access. The socket itself uses upstream peer-credential permissions. Keep the daemon's state directory private (0700). Members of the shared group can connect/read status, but only the configured operator UID and daemon owner can perform ordinary writes. Operators cannot serve filesystem paths or Unix sockets; those operations remain root-only.
+
+### Single-user compatibility profile (PRoot/restricted containers)
+
+The unsuffixed artifacts retain upstream's `ts_omit_unixsocketidentity` build tag. Use them only when the environment's kernel UID mapping prevents the daemon from recognizing its own LocalAPI peer identity, as in the tested Altare PRoot environment (namespace UID 0, kernel peer UID 988). This profile disables per-UID LocalAPI authorization and treats the socket as a same-user capability: the state directory is forced to mode 0700 and the LocalAPI socket is created with mode 0600. Any process running as the same OS user can control this isolated node; do not share that account with untrusted workloads. This does not grant host root, TUN, NET_ADMIN, or host-route access.
+
+Do not use the single-user profile as a substitute for multi-user authorization on a normal Linux host. Conversely, do not assume the peer-credential profile will bootstrap correctly inside PRoot when namespace and kernel UIDs differ.
 
 ## Userspace-mode boundary
 
-This profile does not create a host Tailscale network interface or install Tailscale IP routes into the host network namespace. Ordinary host applications do not automatically route through the tailnet; use the bundled CLI, or explicitly enable the optional SOCKS5/HTTP proxy for applications that support it. The upstream userspace engine does not install MagicDNS into the container's ordinary resolver, so applications using getaddrinfo/getent may resolve public ts.net edge addresses or fail to resolve tailnet names. The bundled Tailscale CLI resolves peer names from its network map.
+This profile does not create a host Tailscale network interface or install Tailscale IP routes into the host network namespace. Ordinary host applications do not automatically route through the tailnet; use the bundled CLI, or explicitly enable the optional SOCKS5/HTTP proxy for applications that support it. The upstream userspace engine does not install MagicDNS into the container's ordinary resolver, so applications using getaddrinfo/getent may resolve public ts.net edge addresses or fail to resolve tailnet names. The bundled Tailscale CLI can resolve peer names from its LocalAPI network map (use the short MagicDNS hostname or the exact FQDN with its trailing dot); this does not mean the ordinary OS resolver can resolve the same name.
 
 SOCKS5 DNS modes must be distinguished: `socks5` resolves names on the client before sending traffic through the proxy, while `socks5h`/`--socks5-hostname` asks the proxy-side resolver to resolve them. In restricted userspace deployments, remote DNS can fail when the exit node has no upstream resolvers (for example, when another Tailscale daemon owns the host resolver). Verify the selected exit node's DNS path separately; do not treat successful SOCKS5 IP traffic as proof that remote DNS works.
+
+### Optional PeerAPI public-DNS fallback
+
+On Linux, an Exit Node runtime can be started with `--peerapi-dns-resolvers=1.1.1.1,1.0.0.1` to provide an explicit per-runtime upstream for public DNS queries received through PeerAPI. Accepts one to four comma-separated IPv4 or IPv6 address literals; DNS port 53 is used. The option is disabled by default.
+
+The fallback is used only when the daemon's system stub resolver points back to Tailscale (`100.100.100.100` / its IPv6 service address), and the queried name has no matching configured tailnet DNS route. A configured global resolver or matching split-DNS route always takes precedence, including intentionally resolver-less routes. If the system resolver points to another address, upstream behavior is unchanged. The option does not edit `/etc/resolv.conf`, host DNS, tailnet-wide DNS settings, or routes. Do not configure Tailscale's own service IP as an upstream.
 
 The no-TUN boundary also applies to inbound packets for the node's Tailscale IP: they are not automatically delivered to the container's ordinary host network stack. In Altare proot, peer-to-node ICMP ping timed out while Tailscale TSMP and PeerAPI probes succeeded. Direct UDP is network-dependent: an earlier test established a direct WireGuard path, while a later retest remained on DERP even though both peers reported UDP=true. Treat CLI-level connectivity, PeerAPI/TSMP, host DNS, host-stack ICMP, and direct-vs-DERP path as separate capabilities. Some kernel-mode features and host DNS integration are not available in this portable profile.
 
@@ -95,7 +147,7 @@ The doctor command queries live LocalAPI status when the daemon is running. It r
 
 ## Install as a service
 
-Run sudo scripts/install-runtime.sh dist/portable-ts-linux-amd64 portable-altare. The installer creates the service but does not start or enable it. Review /etc/portable-ts/runtime.env first, then enable portable-ts.service.
+For ordinary Linux, run sudo scripts/install-runtime.sh dist/portable-ts-linux-amd64-peercred portable-node. For PRoot environments with kernel UID translation, use the unsuffixed single-user artifact instead. The installer creates the service but does not start or enable it. Review /etc/portable-ts/runtime.env first, then enable portable-ts.service.
 
 The service uses a separate LocalAPI socket and state file; it does not connect to or alter another tailscaled instance.
 
@@ -104,5 +156,7 @@ The service uses a separate LocalAPI socket and state file; it does not connect 
 Run go test ./... and go vet ./....
 
 The portable wrapper is intentionally small. Networking, SSH protocol, ACL enforcement, Funnel, Serve, and the other supported Tailscale features remain upstream implementations rather than reimplementations in this repository. See [CHANGELOG.md](CHANGELOG.md) for release history and validation notes.
+
+The pinned Tailscale 1.106.5 PeerAPI DNS fallback is applied reproducibly to the Go module cache by `scripts/patch-tailscale-peerapi-dns.sh`; `scripts/build-linux.sh` runs this patch before building the embedded daemon. CI runs the same patch step before tests and builds. The patch fails closed if the expected upstream source block changes.
 
 Altare application-DNS verification: an application using SOCKS5 remote-DNS mode (socks5h / --socks5-hostname) successfully resolved a tailnet MagicDNS hostname and reached the peer's Tailscale SSH endpoint. Applications that need MagicDNS can use SOCKS5h. The container's ordinary OS resolver remains separate and may still return public ts.net edge addresses because no-TUN mode does not install MagicDNS into the host/container resolver.
