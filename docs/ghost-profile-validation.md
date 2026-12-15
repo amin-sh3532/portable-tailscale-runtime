@@ -214,3 +214,31 @@ Therefore, the inotify quota failure does not break proxy-side public hostname r
 No wrapper workaround can create a separate kernel UID quota from inside PRoot when all apparent users map to host UID 988. Do not silently raise host-wide sysctls, kill unrelated host processes, or weaken isolation. A durable provider-side remedy would require allocating a distinct host UID with available inotify capacity or an explicit host quota adjustment; neither was attempted. Upstream `directManager.runFileWatcher` already handles watcher initialization failure as best-effort without aborting daemon startup. The bounded diagnostic script makes the quota condition reproducible; the external process holders remain outside Altare's visible PID namespace. Issue #45 is resolved as an identified/documented host-environment constraint; no portable-ts code change is required.
 
 No production service/state, host resolver file, sysctl, tailnet ACL, or published artifact was changed during this investigation.
+
+## Altare userspace MagicDNS and LocalAPI DNS query — 2026-12-15 (#49)
+
+### Reproduced resolver split
+
+- Altare has only `lo` and `eth0`; there is no TUN interface. `ip route get 100.100.100.100` selects the ordinary Docker/default-gateway route, not a Tailscale route.
+- `/etc/resolv.conf` points at Docker's `127.0.0.11` stub. Public lookups through that stub work, but the True Vale MagicDNS FQDN does not resolve through `getent`/the OS resolver.
+- `tailscale ping` can resolve the peer by short hostname and by the fully-qualified MagicDNS name with a trailing dot (peer-map match). The FQDN without a trailing dot falls through to the OS resolver and fails.
+- The same MagicDNS FQDN resolves through Altare's SOCKS5 and HTTP proxy paths. A request to True Vale's PeerAPI over the proxy reached the peer and returned the expected HTTP 403 at the unauthenticated root path; this confirms name resolution and peer connectivity, not an application authorization success.
+
+### Internal resolver is healthy
+
+Pinned Tailscale 1.106.5 exposes LocalAPI `GET /localapi/v0/dns-query?name=...&type=A|AAAA`. Upstream source explicitly describes this endpoint as intended for debugging/testing and requires LocalAPI write permission for privacy. It returns a JSON object containing a complete wire-format DNS response and the selected upstream resolver(s).
+
+Added [`scripts/probe-localapi-dns-query.py`](../scripts/probe-localapi-dns-query.py), a read-only probe of that endpoint. It was run successfully:
+
+- Altare single-user runtime: A query for True Vale MagicDNS returned `100.127.8.123`; A/AAAA queries for `example.com` returned public answers. The response identified the True Vale PeerAPI DoH resolver `http://100.127.8.123:54467/dns-query`.
+- True Vale peercred runtime: the same query was run as the configured `nobody` operator (with a temporary execute-only ACL on the isolated socket parent, restored immediately); it returned Altare MagicDNS A `100.113.197.117` and the configured public upstream resolvers.
+
+A temporary Python UDP bridge prototype on `127.0.0.1:5353` translated DNS A/AAAA requests to the LocalAPI endpoint and successfully returned the MagicDNS A record and public A/AAAA answers. The prototype was stopped and removed. It did not alter `/etc/resolv.conf` or listen on port 53.
+
+### What remains unsolved
+
+The daemon's internal resolver and PeerAPI DNS path work; the failure is wiring ordinary OS resolver requests into that resolver in userspace-networking mode. The LocalAPI `dns-query` endpoint is explicitly a debug/testing API, not a documented production DNS transport, so the probe is not being promoted into a production dependency without further validation.
+
+A local bridge can safely listen on a dedicated loopback port (for example `127.0.0.1:5353`) for applications that support a custom DNS server. That alone does not change the system resolver, which reads Docker's `127.0.0.11` stub and expects port 53. Making all ordinary applications use the bridge would require one of: a private resolver-file overlay for processes launched through an additional namespace/PRoot layer; host/container resolver configuration; or interception of the shared Docker DNS address. The latter two are not authorized, and Altare has no `proot` executable or available mount namespace capability for a private overlay in this test environment.
+
+No listener was started on `127.0.0.11:53`, `127.0.0.1:53`, or any shared DNS address; no host resolver file, Docker DNS config, ACL, route, or sysctl was changed. The dedicated-port prototype was stopped. Issue #49 remains open because ordinary OS MagicDNS is still unavailable; the supported proxy and LocalAPI paths are proven functional.
