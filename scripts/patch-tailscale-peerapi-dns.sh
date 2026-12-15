@@ -6,12 +6,22 @@ MODULE_VERSION="$(go list -m -f '{{.Version}}' tailscale.com)"
 go mod download tailscale.com
 SRC="$(go env GOMODCACHE)/tailscale.com@${MODULE_VERSION}/net/dns/resolver/tsdns.go"
 [[ -f "$SRC" ]] || { echo "Tailscale source not found: $SRC" >&2; exit 1; }
+SRC_DIR="$(dirname "$SRC")"
+SRC_MODE="$(stat -c '%a' "$SRC")"
+DIR_MODE="$(stat -c '%a' "$SRC_DIR")"
+restore_modes() {
+  chmod "$SRC_MODE" "$SRC" 2>/dev/null || true
+  chmod "$DIR_MODE" "$SRC_DIR" 2>/dev/null || true
+}
+trap restore_modes EXIT
+# Go's module cache is read-only, and gofmt atomically replaces files via a
+# temporary sibling. Temporarily grant owner write access, then restore modes.
+chmod u+w "$SRC_DIR" "$SRC"
 if grep -q 'portable-ts: peerapi resolver fallback' "$SRC"; then
   gofmt -w "$SRC"
   echo "Portable PeerAPI DNS patch already applied to tailscale.com ${MODULE_VERSION}"
   exit 0
 fi
-chmod u+w "$SRC"
 python3 - "$SRC" <<'PY'
 from pathlib import Path
 import sys
