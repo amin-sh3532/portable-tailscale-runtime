@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing stable tag to build and publish (for example v1.106.6)"
+        description: "Existing stable tag to build and publish (for example v0.3.0-ts1.106.6)"
         required: true
         type: string
 
@@ -16,7 +16,6 @@ permissions:
 
 jobs:
   release:
-    if: ${{ !contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
@@ -30,16 +29,24 @@ jobs:
           go-version: "1.27.4"
           cache: true
 
-      - name: Verify release tag matches upstream module version
+      - name: Parse product and upstream versions; verify upstream pin
+        id: release_meta
         env:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          MODULE_VERSION="$(go list -m -f '{{.Version}}' tailscale.com)"
-          EXPECTED_TAG="${MODULE_VERSION}"
-          if [[ "$RELEASE_TAG" != "$EXPECTED_TAG" ]]; then
-            echo "Release tag $RELEASE_TAG must match embedded upstream version $EXPECTED_TAG" >&2
+          if [[ ! "$RELEASE_TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-ts([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Expected stable tag v<portable-semver>-ts<tailscale-semver>, got: $RELEASE_TAG" >&2
             exit 1
           fi
+          PORTABLE_VERSION="${BASH_REMATCH[1]}"
+          TAILSCALE_VERSION="v${BASH_REMATCH[2]}"
+          MODULE_VERSION="$(go list -m -f '{{.Version}}' tailscale.com)"
+          if [[ "$TAILSCALE_VERSION" != "$MODULE_VERSION" ]]; then
+            echo "Tag embeds Tailscale $TAILSCALE_VERSION but go.mod pins $MODULE_VERSION" >&2
+            exit 1
+          fi
+          echo "portable_version=v$PORTABLE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tailscale_version=$TAILSCALE_VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Apply portable PeerAPI DNS patch
         run: scripts/patch-tailscale-peerapi-dns.sh
@@ -59,8 +66,8 @@ jobs:
 
       - name: Build release artifacts
         env:
-          VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          TAILSCALE_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          VERSION: ${{ steps.release_meta.outputs.portable_version }}
+          TAILSCALE_VERSION: ${{ steps.release_meta.outputs.tailscale_version }}
         run: scripts/build-linux.sh
 
       - name: Verify release artifacts

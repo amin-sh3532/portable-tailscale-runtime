@@ -4,7 +4,7 @@ All notable changes to Portable Tailscale Runtime are documented here.
 
 ## [Unreleased]
 
-## [1.106.6] - 2026-12-15
+## [0.3.0-ts1.106.6] - 2026-12-15
 
 ### Upstream
 

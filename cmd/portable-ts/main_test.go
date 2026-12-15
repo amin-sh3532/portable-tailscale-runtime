@@ -20,8 +20,8 @@ import (
 )
 
 func TestFormatVersionLineIncludesBuildProfile(t *testing.T) {
-	got := formatVersionLine("v1.106.6", "1.106.6", "peercred")
-	want := "portable-ts v1.106.6 (Tailscale 1.106.6; profile=peercred)"
+	got := formatVersionLine("v0.3.0-ts1.106.6", "1.106.6", "peercred")
+	want := "portable-ts v0.3.0-ts1.106.6 (Tailscale 1.106.6; profile=peercred)"
 	if got != want {
 		t.Fatalf("formatVersionLine() = %q, want %q", got, want)
 	}
