@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing stable tag to build and publish (for example v0.2.0)"
+        description: "Existing stable tag to build and publish (for example v1.106.6)"
         required: true
         type: string
 
@@ -30,6 +30,17 @@ jobs:
           go-version: "1.27.4"
           cache: true
 
+      - name: Verify release tag matches upstream module version
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          MODULE_VERSION="$(go list -m -f '{{.Version}}' tailscale.com)"
+          EXPECTED_TAG="v${MODULE_VERSION}"
+          if [[ "$RELEASE_TAG" != "$EXPECTED_TAG" ]]; then
+            echo "Release tag $RELEASE_TAG must match embedded upstream version $EXPECTED_TAG" >&2
+            exit 1
+          fi
+
       - name: Apply portable PeerAPI DNS patch
         run: scripts/patch-tailscale-peerapi-dns.sh
 
@@ -49,7 +60,7 @@ jobs:
       - name: Build release artifacts
         env:
           VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          TAILSCALE_VERSION: v1.106.5
+          TAILSCALE_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: scripts/build-linux.sh
 
       - name: Verify release artifacts

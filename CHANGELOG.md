@@ -4,12 +4,18 @@ All notable changes to Portable Tailscale Runtime are documented here.
 
 ## [Unreleased]
 
+## [1.106.6] - 2026-12-15
+
+### Upstream
+
+- Pin the embedded daemon and CLI to upstream Tailscale `v1.106.6`. This release removes a false-positive `magicsock-receive-func-error` health warning on IPv4-only networks when IPv6 UDP reads return `EHOSTUNREACH`; read errors remain logged and paced.
+
 ### Added
 
 - Peer-credential Linux artifacts alongside the existing single-user compatibility profile, for per-UID LocalAPI authorization and optional operator users.
 - Build profile reporting in the version and doctor commands.
 - Linux parent-death signaling for spawned daemon and CLI subprocesses, preventing orphan processes if the portable-ts supervisor is killed unexpectedly.
-- Retain github.com/pkg/sftp v1.13.13 for the embedded SSH/SFTP server to include the fix for GO-2026-7077; this intentionally overrides upstream Tailscale 1.106.5's vulnerable v1.13.11 pin.
+- Retain github.com/pkg/sftp v1.13.13 for the embedded SSH/SFTP server to include the fix for GO-2026-7077; this intentionally overrides upstream Tailscale 1.106.6's vulnerable v1.13.11 pin.
 - Add an opt-in `--peerapi-dns-resolvers` fallback for public PeerAPI DNS queries when the system stub resolver points back to Tailscale and no configured tailnet global or matching split-DNS route exists.
 
 ### Changed
