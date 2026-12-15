@@ -223,3 +223,11 @@ No production Tailscale service, host resolver file, ACL, sysctl, route, or pers
 - At the latest sample, 35 processes with kernel real UID 988 were visible in the Altare PID namespace and one inotify instance was visible. After earlier `EMFILE` failures, one raw `inotify_init1` succeeded and 40 sequential create/close probes passed. The failure is intermittent; this does not identify a host-level quota consumer outside the container view.
 - SOCKS5 remote-DNS and HTTP-proxy hostname E2E passed while separate raw inotify probes had previously returned `EMFILE`, confirming that the proxy DNS failure is independent. See #45 and #49.
 - No sysctl, UID, host file limit, resolver file, ACL, or production service was changed.
+
+### Tailscale Serve isolated functional check — 2026-12-15
+
+- On the isolated true-vale peercred runtime, started a temporary loopback HTTP upstream at `127.0.0.1:18743` and configured the embedded official CLI with `tailscale serve --bg --http=8080 http://127.0.0.1:18743`.
+- `tailscale serve status` reported the expected tailnet-only HTTP endpoint and loopback upstream. A request to the Serve FQDN through the same node's SOCKS5 proxy returned HTTP 200 with the expected test body.
+- From Altare, the same endpoint through SOCKS5 failed with SOCKS code 1 and HTTP proxy timed out. The existing tailnet policy blocks the reverse true-vale-to-Altare TCP/443 path; this Serve-port cross-node check is therefore policy-limited/inconclusive. No ACL/policy changes were attempted.
+- Cleanup completed: `tailscale serve reset`, temporary HTTP server stopped, and temp directory removed; `serve status` returned `No serve config` afterward.
+- Funnel was not enabled because it would expose the test service publicly; no public exposure was authorized or performed.
