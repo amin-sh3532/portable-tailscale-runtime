@@ -143,11 +143,28 @@ With the updated artifact running as PIDs `53466/53476`, exactly one competing w
 
 No production `/opt/altare-node` binary or state, host DNS, ACL, route, public Funnel, or stable `v0.2.0` artifact was changed.
 
+### GHOST-20261215-003 — five-minute idle soak
+
+On the same updated Altare artifact (wrapper PID `53794`, daemon PID `53804`), a single 301.17-second idle soak ran from 04:03:19 to 04:08:20 UTC with samples every 60 seconds and no network workload.
+
+| UTC | Wrapper CPU ticks | Wrapper PSS/RSS KiB* | Daemon CPU ticks | Daemon PSS/RSS KiB | Daemon `/proc/io` read/write bytes |
+|---|---:|---:|---:|---:|---:|
+| 04:03:19 | 15 | 57,645 / 57,660 | 35 | 37,545 / 37,560 | 0 / 53,248 |
+| 04:04:20 | 15 | 57,645 / 57,660 | 36 | 37,537 / 37,552 | 0 / 53,248 |
+| 04:05:20 | 15 | 57,645 / 57,660 | 39 | 36,101 / 36,116 | 0 / 53,248 |
+| 04:06:20 | 15 | 57,645 / 57,660 | 40 | 36,101 / 36,116 | 0 / 53,248 |
+| 04:07:20 | 15 | 57,645 / 57,660 | 42 | 36,133 / 36,148 | 0 / 53,248 |
+| 04:08:20 | 15 | 57,645 / 57,660 | 44 | 36,133 / 36,148 | 0 / 53,248 |
+
+Over 301.17 seconds, wrapper CPU delta was 0 ticks and it recorded no storage I/O. Daemon CPU delta was 9 ticks, with zero storage reads and no additional storage writes. Wrapper remained at 8 threads / 9 FDs; daemon remained at 9 threads / 20 FDs. Daemon PSS/RSS fell by about 1.4 MiB early in the sample and then stayed within a 32 KiB band; no monotonic growth was observed. State SHA-256 remained unchanged at both ends: `691b4332d5e1b7c036434cf5f2f425d9a11bfff239df3980c85860740327f0e2`.
+
+`/proc/PID/io` is storage I/O, not network traffic. `*` Wrapper PSS/RSS remain raw procfs observations only; no independent attributable measurement was obtained, so they are not accepted as a memory budget. This is a five-minute idle observation, not an overnight or active stress guarantee.
+
 ## Remaining Ghost Profile evidence gaps
 
 These are the only remaining items to track for this workstream; do not treat older compatibility, DNS, ARM64, Serve/Funnel, or ACL notes elsewhere in this historical matrix as active Ghost Profile gates.
 
-- Longer idle/active soak and independent, attributable Altare wrapper memory accounting. The existing PRoot wrapper RSS/PSS value is invalid; daemon-only memory observations remain valid only for the daemon process.
+- A five-minute idle soak on the current artifact is complete. An overnight or active stress soak is non-blocking; existing active workload evidence is retained and will not be repeated without a relevant code change. Independent, attributable Altare wrapper memory accounting remains INCONCLUSIVE: raw PRoot procfs values are not accepted as a memory budget; daemon-only memory observations are reported separately.
 - Keep the peercred (distinct kernel peer UID) and single-user (same-UID shared LocalAPI administrative capability) security contracts explicit. Do not describe the single-user profile as multi-user authorization or weaken peercred checks for convenience.
 
 Already-recorded physical SSH, Exit Node, and official CLI interoperability results are accepted as baseline and are not to be repeated absent a directly relevant code change or observed regression.
