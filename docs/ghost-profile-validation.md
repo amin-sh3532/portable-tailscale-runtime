@@ -49,6 +49,8 @@ Wrapper PID `44849`, daemon PID `44902`, SOCKS5 `127.0.0.1:10557`.
 
 A subsequent 15-second idle observation recorded 2 additional CPU ticks and zero `/proc/io` read/write-byte delta. Wrapper PSS remained 57,824 KiB; daemon PSS changed from 47,720 to 48,056 KiB during that interval. These values are process snapshots, not a statistically sampled memory envelope.
 
+A separate 60-second idle recheck recorded wrapper PSS/RSS `57,824/57,832 KiB` and daemon PSS/RSS decreasing from `48,160/48,168 KiB` to `41,184/41,192 KiB`; CPU delta was 2 ticks, storage read/write deltas were 0/0 bytes, and thread/FD counts remained 9/7 for the wrapper and 10/25 for the daemon. The post-load daemon memory reduction is consistent with retained heap being reclaimed during idle, but this remains a single sample.
+
 ### Altare — single-user / PRoot
 
 Wrapper PID `45216`, daemon PID `45226`, SOCKS5 `127.0.0.1:10555`.
@@ -60,6 +62,8 @@ Wrapper PID `45216`, daemon PID `45226`, SOCKS5 `127.0.0.1:10555`.
 | 3 | 24/24 | 148* | 35,772 / 36,872 / 36,892 | 31 | 16,384 / 0 |
 
 A subsequent 15-second idle observation recorded 3 additional CPU ticks, zero read-byte delta, and 8,192 write bytes; daemon PSS changed from 36,908 to 37,200 KiB.
+
+A separate 60-second idle recheck recorded daemon PSS/RSS stable at `31,268/31,276 KiB`, 3 CPU ticks, zero storage-read bytes, and 4,096 storage-write bytes; thread/FD counts remained 9/20 for the daemon. The wrapper still reported only 148 KiB PSS / 156 KiB RSS, so its memory figure remains invalid under this PRoot procfs view.
 
 `*` PRoot `/proc` does not provide a credible wrapper RSS/PSS reading in this environment: the live Go wrapper reports `VmSize` about 1.3 GiB, 806 memory-map entries, and 7 threads, but only `VmRSS=156 KiB` / `Pss=148 KiB`. The daemon's own RSS/PSS is populated (for example `VmRSS` about 33 MiB after the first sample). Consequently, do not add the wrapper's 148 KiB to daemon PSS or claim a total-process memory figure for Altare from this procfs view. A cgroup-level value is shared with unrelated container processes and is not an attributable per-runtime measurement.
 
