@@ -59,6 +59,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: portable-ts-linux
+          retention-days: 1
           path: |
             dist/portable-ts-linux-amd64
             dist/portable-ts-linux-arm64
